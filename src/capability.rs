@@ -28,6 +28,11 @@ pub struct Capability {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub consumed: bool,
+    /// P3/D11: the declare's `action_requests` anchor row id — invoke records
+    /// the canonical outcome (`record_outcome`) against it. `None` for legacy
+    /// capabilities rehydrated from pre-P3 ledger events; outcome recording
+    /// skips those honestly rather than guessing an anchor.
+    pub anchor_row_id: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -38,12 +43,16 @@ pub struct CapabilityStore {
 impl CapabilityStore {
     /// Declare a capability for an authenticated session. TTL is bounded by
     /// the session's remaining life — a capability never outlives its session.
+    /// `anchor_row_id` (P3/D11) is the declare's `action_requests` anchor row
+    /// id: live declares always carry `Some` (the gate anchors before any
+    /// verdict); `None` exists for unit tests and legacy rehydration only.
     pub fn declare(
         &mut self,
         session: &Session,
         op: OpId,
         ttl_secs: Option<u64>,
         one_shot: Option<bool>,
+        anchor_row_id: Option<String>,
     ) -> Result<Capability, CapbrokerError> {
         let ttl = ttl_secs.unwrap_or(DEFAULT_CAP_TTL_SECS);
         if !(MIN_CAP_TTL_SECS..=MAX_CAP_TTL_SECS).contains(&ttl) {
@@ -62,6 +71,7 @@ impl CapabilityStore {
             created_at: now,
             expires_at,
             consumed: false,
+            anchor_row_id,
         };
         self.caps.insert(cap.id, cap.clone());
         Ok(cap)
@@ -109,6 +119,7 @@ impl CapabilityStore {
                     op,
                     ttl_secs,
                     one_shot,
+                    anchor_row_id,
                 } => {
                     let Ok(id) = Uuid::parse_str(capability_id) else {
                         continue;
@@ -131,6 +142,7 @@ impl CapabilityStore {
                             // reconstruction of the expiry.
                             expires_at: created + Duration::seconds(*ttl_secs as i64),
                             consumed: false,
+                            anchor_row_id: anchor_row_id.clone(),
                         },
                     );
                 }
@@ -190,13 +202,19 @@ mod tests {
         let mut store = CapabilityStore::default();
         let session = test_session();
         let cap = store
-            .declare(&session, prove("fixture"), None, None)
+            .declare(&session, prove("fixture"), None, None, None)
             .unwrap();
         assert!(cap.one_shot);
         assert_eq!(cap.ttl_secs, DEFAULT_CAP_TTL_SECS);
         // Expiry bounded by session life (1h) — declare with huge ttl.
         let cap2 = store
-            .declare(&session, prove("fixture"), Some(MAX_CAP_TTL_SECS), None)
+            .declare(
+                &session,
+                prove("fixture"),
+                Some(MAX_CAP_TTL_SECS),
+                None,
+                None,
+            )
             .unwrap();
         assert!(cap2.expires_at <= session.expires_at);
     }
@@ -205,9 +223,11 @@ mod tests {
     fn test_out_of_bounds_cap_ttl_rejected() {
         let mut store = CapabilityStore::default();
         let session = test_session();
-        assert!(store.declare(&session, prove("f"), Some(0), None).is_err());
         assert!(store
-            .declare(&session, prove("f"), Some(MAX_CAP_TTL_SECS + 1), None)
+            .declare(&session, prove("f"), Some(0), None, None)
+            .is_err());
+        assert!(store
+            .declare(&session, prove("f"), Some(MAX_CAP_TTL_SECS + 1), None, None)
             .is_err());
     }
 
@@ -217,7 +237,7 @@ mod tests {
         let session_a = test_session();
         let session_b = test_session();
         let cap = store
-            .declare(&session_a, prove("fixture"), None, None)
+            .declare(&session_a, prove("fixture"), None, None, None)
             .unwrap();
         // Own session: found.
         assert!(store
@@ -235,7 +255,7 @@ mod tests {
         let mut store = CapabilityStore::default();
         let session = test_session();
         let cap = store
-            .declare(&session, prove("fixture"), None, None)
+            .declare(&session, prove("fixture"), None, None, None)
             .unwrap();
         store.mark_consumed(&cap.id);
         let err = store
@@ -249,7 +269,7 @@ mod tests {
         let mut store = CapabilityStore::default();
         let session = test_session();
         let cap = store
-            .declare(&session, prove("fixture"), None, None)
+            .declare(&session, prove("fixture"), None, None, None)
             .unwrap();
 
         // Synthesize the ledger event stream a real invoke would produce.
@@ -265,6 +285,7 @@ mod tests {
                     op: cap.op.clone(),
                     ttl_secs: cap.ttl_secs,
                     one_shot: cap.one_shot,
+                    anchor_row_id: cap.anchor_row_id.clone(),
                 },
             },
             crate::ledger::LedgerEvent {

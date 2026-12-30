@@ -17,14 +17,18 @@ model.
 
 ## Status
 
-**P2 (partial) — review tier exercised end-to-end by two ops.** The P0
-vertical slice (one typed operation `VaultProve`, full session handshake,
-hash-chained ledger, HMAC proofs, typed client) routes every
-`capability.declare` through mirror-lab/mirror-guard — the single canonical
-authorization implementation (D1). P2 adds the `DbQuery` adapter (user-side DB
-query, `RedactedOutput`) and the `AppFill` clipboard handoff (`NeverDisclose`,
-D10), both exercising the review tier end-to-end; Vaultwarden session holding
-remains future work. Design decisions D1–D10 are locked in
+**P3 (first increment) — preference projection landed.** The P0 vertical slice
+(one typed operation `VaultProve`, full session handshake, hash-chained ledger,
+HMAC proofs, typed client) routes every `capability.declare` through
+mirror-lab/mirror-guard — the single canonical authorization implementation
+(D1). P2 added the `DbQuery` adapter (user-side DB query, `RedactedOutput`) and
+the `AppFill` clipboard handoff (`NeverDisclose`, D10), both exercising the
+review tier end-to-end. P3's first increment (D11) closes the history loop:
+every invoke records a canonical outcome against its declare's anchor, and
+subsequent declares project that history as assumptions-with-doubt —
+informational only, never verdict modulation. Mirror-log ingestion of broker
+ledgers (the second P3 thread) remains future work, as does Vaultwarden
+session holding. Design decisions D1–D11 are locked in
 [`specs/CAPBROKER_SPEC.md`](specs/CAPBROKER_SPEC.md); the fork disposition is
 inventoryed in [`specs/GUARD_INVENTORY.md`](specs/GUARD_INVENTORY.md). Changes
 to a decision require a new provenance entry — no silent overwrites.
@@ -168,6 +172,42 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
   (T3/T7): rewriting, truncation, and reordering are detectable; fabrication
   by a compromised broker is not — that needs external anchoring (P3).
 
+## What P3 adds (first increment, D11)
+
+- **Outcome recording — the history loop closes.** Every invoke that reaches an
+  adapter records a terminal outcome through mirror-guard's canonical path
+  (`AnnealingPipeline::record_outcome`) against the declare's `action_requests`
+  anchor: success **and** failure (history without failures would be
+  survivorship-biased). The anchor transitions to `executed` — mirror-guard's
+  canonical lifecycle. First-outcome-per-declare wins (the schema's
+  `UNIQUE(action_id)` is canonical, not extended); retries surface as cycles
+  (D9), never rewriting history. Recording is best-effort: delivery never
+  fails because detection bookkeeping did.
+- **Projection as assumptions-with-doubt.** Subsequent declares for the same
+  op+scope project that history read-only (`json_extract` over the anchor
+  payload, scope-exact): counts and age ride the provenance payload's durable
+  `history` block and the reviewer-facing wire reason — with explicit limits
+  ("first outcome per declare only, decays without reinforcement, may be
+  stale"). **The boundary is the decision:** projection never modulates
+  trust_layer or confidence. Detection ≠ authorization; D9's human re-declare
+  stays the only elevation path. A declare with rich history gets the same
+  verdict — what changes is what reviewers (and future readers of guard.db)
+  can see.
+- **Honest trust state.** Declares carry no source memory node yet, so
+  `record_outcome`'s reinforce/decay path has nothing to update
+  (`ExecutedTrustUpdateFailed` — expected, logged at debug, not an error).
+  Memory-node projection (giving outcomes a real decay target) is recorded as
+  open question §13.5: it places capbroker conventions inside the canonical
+  graph, which needs its own D1 rule-2 provenance conversation.
+
+## What P3 deliberately does not do (yet)
+
+- No verdict modulation from machine history — that would make repetition a
+  bypass of human review (D9/D11 boundary).
+- No mirror-log ingestion / external ledger anchoring yet — the second P3
+  thread; fabrication-by-compromised-broker remains undetectable until it
+  lands (T3 residual, stated honestly above).
+
 ## What P2 deliberately does not do
 
 - No Vaultwarden session holding — the remaining P2 adapter from the spec's
@@ -178,7 +218,7 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
 
 ```sh
 cargo build --workspace
-cargo test --workspace        # 83 unit + 21 acceptance + 4 client tests
+cargo test --workspace        # 89 unit + 22 acceptance + 4 client tests
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -251,11 +291,12 @@ cargo run -p capbroker-client --example live_smoke -- \
 
 | Path | What |
 |---|---|
-| `specs/CAPBROKER_SPEC.md` | The spec. D1–D10 locked with provenance UUIDs. |
+| `specs/CAPBROKER_SPEC.md` | The spec. D1–D11 locked with provenance UUIDs. |
 | `specs/GUARD_INVENTORY.md` | Fork disposition (D1 obligation 1) + D7 mapping table. |
 | `src/session.rs` | Handshake, peer binding, D6 bounds |
 | `src/gate.rs` | Canonical mirror-guard seam (D1/D7: operation facts only) |
 | `src/grants.rs` | D9 grant store: pre-grants + cycle counts (capbroker-owned) |
+| `src/projection.rs` | D11 outcome-history projection: assumptions-with-doubt, read-only |
 | `src/operation.rs` | Closed `OpId` enum + contract registry |
 | `src/capability.rs` | Per-session namespace, one-shot consumption |
 | `src/ledger.rs` | Append-only hash-chained JSONL |

@@ -59,6 +59,12 @@ pub enum EventPayload {
         op: OpId,
         ttl_secs: u64,
         one_shot: bool,
+        /// P3/D11: the `action_requests` anchor row id this capability's
+        /// declare created — invoke records the canonical outcome against it.
+        /// Absent in pre-P3 ledger events (`serde(default)`) and for legacy
+        /// rehydrated capabilities; outcome recording skips those honestly.
+        #[serde(default)]
+        anchor_row_id: Option<String>,
     },
     CapabilityDenied {
         session_id: String,
@@ -272,6 +278,7 @@ mod tests {
             },
             ttl_secs: 300,
             one_shot: true,
+            anchor_row_id: None,
         }
     }
 

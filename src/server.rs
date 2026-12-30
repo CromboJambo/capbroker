@@ -267,12 +267,13 @@ fn handle_declare(
         .gate
         .declare(&p.op, chrono::Utc::now(), &state.grants)?
     {
-        GateDecision::Granted => {
+        GateDecision::Granted { anchor_row_id } => {
             let cap = lock(&state.capabilities)?.declare(
                 &session,
                 p.op.clone(),
                 p.ttl_secs,
                 p.one_shot,
+                Some(anchor_row_id),
             )?;
             lock(&state.ledger)?.append(
                 EventPayload::CapabilityAuthorized {
@@ -281,6 +282,7 @@ fn handle_declare(
                     op: cap.op.clone(),
                     ttl_secs: cap.ttl_secs,
                     one_shot: cap.one_shot,
+                    anchor_row_id: cap.anchor_row_id.clone(),
                 },
                 p.correlation_id,
             )?;
@@ -419,7 +421,22 @@ fn handle_invoke(
         }
     };
     let output = match output {
-        Ok(o) => o,
+        Ok(o) => {
+            // P3/D11: record the success outcome against this declare's anchor
+            // (canonical mirror-guard path; closes the D9 history loop).
+            // Best-effort — delivery must not fail because detection
+            // bookkeeping did. First-outcome-per-declare wins; a retry after
+            // a later ledger failure hits the UNIQUE pre-check and skips.
+            if let Some(anchor) = cap.anchor_row_id.as_deref() {
+                if let Err(rec_err) = state.gate.record_outcome(anchor, true) {
+                    tracing::warn!(
+                        error = %rec_err,
+                        "outcome recording failed (best-effort; delivery unaffected)"
+                    );
+                }
+            }
+            o
+        }
         Err(e) => {
             // "Granted but execution failed" is an auditable distinction (§6).
             if let Ok(mut ledger) = lock(&state.ledger) {
@@ -431,6 +448,16 @@ fn handle_invoke(
                     },
                     p.correlation_id,
                 );
+            }
+            // P3/D11: the failure is an outcome too — history without failures
+            // would be survivorship-biased (D11 doubt discipline).
+            if let Some(anchor) = cap.anchor_row_id.as_deref() {
+                if let Err(rec_err) = state.gate.record_outcome(anchor, false) {
+                    tracing::warn!(
+                        error = %rec_err,
+                        "outcome recording failed (best-effort; delivery unaffected)"
+                    );
+                }
             }
             return Err(e);
         }

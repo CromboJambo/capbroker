@@ -215,6 +215,55 @@ handoff fails honestly under test and no test ever touches a real clipboard;
 the mechanism logic (set/clear ordering, generation semantics, UTF-8 gate) is
 covered by unit tests against an in-memory recorder.
 
+### D11 — Preference projection: outcomes recorded canonically, projected as assumptions-with-doubt
+
+**Selection (fixed 2026-12-30):** P3's first increment closes the history loop
+D9 opened and projects it read-only. Every invoke that reaches an adapter
+records a terminal outcome through mirror-guard's canonical path
+(`AnnealingPipeline::record_outcome`) against the declare's `action_requests`
+anchor — success **and** failure (history without failures would be
+survivorship-biased). Subsequent declares for the same op+scope project that
+history as **assumptions-with-doubt**: counts, age, and explicit limits ride
+the provenance payload and the reviewer-facing wire reason.
+
+**The boundary (the decision proper):** projection is **informational only —
+it never modulates trust_layer or confidence**. Detection ≠ authorization:
+machine-observed success history is detection, and D9's human re-declare
+remains the only elevation path for review-tier ops. The gate verdict for a
+declare with rich history is identical to one without; what changes is what
+the reviewer (and any future reader of guard.db) can see.
+
+**Mechanism:**
+
+1. **Anchor threading**: `GateDecision::Granted` carries the `action_requests`
+   row id (not the provenance UUID — `record_outcome` keys on the row id, the
+   D9 join discipline). The capability carries it; the `CapabilityAuthorized`
+   ledger event carries it (`serde(default)` for pre-P3 events); rehydration
+   preserves it. Legacy capabilities without an anchor skip outcome recording
+   honestly rather than guessing.
+2. **First-outcome-per-declare wins**: mirror-guard's `UNIQUE(action_id)` is
+   canonical and not extended. A retry after a recorded result hits the
+   pre-check and skips — retries surface as cycles (D9), never rewriting
+   history.
+3. **Projection query**: read-only `json_extract` over the payload capbroker
+   writes at anchor time (`{"op", "scope"}`), scope-exact. The doubt note
+   states what the projection might miss and how stale it can be (AGENTS.md:
+   every abstraction carries its own doubt) — not just the counts.
+4. **Honest trust state**: declares carry `source_node_id: None`, so
+   `record_outcome` returns `ExecutedTrustUpdateFailed` — expected, not an
+   error: there is no memory-graph node to reinforce/decay yet. The outcome
+   row + anchor transition (`executed`) are the durable facts;
+   `confidence_delta: 0.0` claims no trust adjustment.
+
+**Deferred (open question §13.5):** memory-node projection — writing op+scope
+patterns as mirror-guard memory nodes (`NodeKind::Pattern`) would give
+`record_outcome` a real reinforce/decay target and let `doubt_fallback`
+surface stale patterns. That places capbroker-specific conventions inside the
+canonical graph: a D1 rule-2 conversation requiring its own provenance entry,
+not a unilateral implementation.
+
+UUID `a98ca378-2576-4fc2-a952-c1a727433a55`.
+
 ## 4. Session model
 
 ### 4.1 Handshake
@@ -556,12 +605,21 @@ typed-client timing (D8). Remaining:
    *(Resolved 2026-12-30 by **D9**: re-declare model, 28-day pending horizon,
    cycle-aware dedup — see §3 D9. Implemented at `41b25cb`+; delivery of
    `RedactedOutput` rows ships with the resolution flow.)*
+5. **Memory-node projection (P3 follow-up)**: write op+scope patterns as
+   mirror-guard memory nodes (`NodeKind::Pattern`) so `record_outcome` has a
+   real reinforce/decay target and `doubt_fallback` surfaces stale patterns.
+   Blocked on the D1 rule-2 conversation: capbroker-specific node conventions
+   inside the canonical graph need their own provenance entry + user decision.
+   *(Surfaced by D11; outcome recording + informational projection shipped
+   without it — `ExecutedTrustUpdateFailed` is the expected honest state
+   until then.)*
 
 ---
 
-*Provenance: decisions D1–D5 fixed 2026-12-29, D6–D10 fixed 2026-12-30 (UUIDs
+*Provenance: decisions D1–D5 fixed 2026-12-29, D6–D11 fixed 2026-12-30 (UUIDs
 in §3; D9 `05637f5b-eadb-49a3-a24a-f101464bb207`, D10
-`2a153aa8-ba7c-46a1-9fc1-880425a33f0c`). Fork finding recorded 2026-12-29
+`2a153aa8-ba7c-46a1-9fc1-880425a33f0c`, D11
+`a98ca378-2576-4fc2-a952-c1a727433a55`). Fork finding recorded 2026-12-29
 against `crabjar/crates/guard` @ bfc1bd9 and `mirror-lab/mirror-guard` @
 148ba3ad. Any change to a decision requires a new provenance entry appended
 here — no silent overwrites.*

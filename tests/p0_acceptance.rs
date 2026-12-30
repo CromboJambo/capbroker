@@ -1258,6 +1258,59 @@ fn p2_app_fill_review_tier_and_honest_handoff_failure() {
     );
 }
 
+#[test]
+fn p3_outcome_recorded_and_projected_end_to_end() {
+    let mut rig = TestRig::setup(RigConfig::default());
+    rig.start();
+    let session = rig.open_session(None);
+    let mut client = rig.client();
+
+    // Auto-eligible op: the declare grants immediately (no D9 flow needed) —
+    // outcome recording must work on every granted path, not just review-tier.
+    let op = prove("fixture");
+    let decl = client
+        .capability_declare(&session.session_token, &op, None, None, None)
+        .unwrap();
+    assert_eq!(decl.status, "granted");
+    let cap_id = decl.capability_id.unwrap();
+
+    // Invoke succeeds → the canonical outcome is recorded against the anchor.
+    let inv = client
+        .capability_invoke(&session.session_token, &cap_id)
+        .unwrap();
+    assert_eq!(inv.disclosure, "proof_only");
+
+    let guard_db = rig.ledger_path.parent().unwrap().join("guard.db");
+    let conn = rusqlite::Connection::open(&guard_db).unwrap();
+    // Outcome row exists with success=1 (P3/D11 closes the D9 history loop).
+    let success: i64 = conn
+        .query_row("SELECT success FROM action_outcomes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(success, 1);
+    // The anchor transitioned through mirror-guard's canonical lifecycle.
+    let status: String = conn
+        .query_row("SELECT status FROM action_requests", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "executed");
+
+    // Second declare for the same op+scope: the fresh anchor's payload carries
+    // the projected history — durable assumptions-with-doubt (D11). The verdict
+    // is unchanged (still auto-eligible); projection informs, never decides.
+    let decl2 = client
+        .capability_declare(&session.session_token, &op, None, None, None)
+        .unwrap();
+    assert_eq!(decl2.status, "granted");
+    let payload: String = conn
+        .query_row(
+            "SELECT payload FROM action_requests ORDER BY requested_at DESC, rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(payload.contains("\"history\""), "{payload}");
+    assert!(payload.contains("\"successes\":1"), "{payload}");
+}
+
 /// Helper kept out of the test list: ensure a path exists for diagnostics.
 #[allow(dead_code)]
 fn _assert_path(_p: &Path) {}
