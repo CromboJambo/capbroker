@@ -25,6 +25,13 @@ age = "0.11"
 zeroize = { version = "1", features = ["alloc"] }
 libc = "0.2"
 rand = "0.8"
+# D1: mirror-lab/mirror-guard is the single canonical authorization
+# implementation. The spec records the git+path form
+# (github.com/CromboJambo/mirror-lab, branch main); a plain path dep is
+# used until mirror-lab lands on fleet Gitea — same crate, live tree,
+# no vendored copy (D1: never two independently authoritative
+# implementations).
+mirror-guard = { path = "../mirror-lab/mirror-guard" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

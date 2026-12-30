@@ -81,7 +81,8 @@ pub struct SessionInfo {
 pub struct DeclareInfo {
     #[serde(default)]
     pub capability_id: Option<String>,
-    /// `"granted"` or `"denied"`.
+    /// `"granted"`, `"pending_approval"` (P1: queued via mirror-guard
+    /// concierge — no capability exists), or `"denied"`.
     pub status: String,
     #[serde(default)]
     pub reason: Option<String>,

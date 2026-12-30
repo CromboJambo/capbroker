@@ -463,9 +463,12 @@ Resolved 2026-12-30: expiry bounds (D6), authn/authz mapping separation (D7),
 typed-client timing (D8). Remaining:
 
 1. Concrete session-expiry default within [15 min, 24 h] — P0 implementation
-   choice inside the D6 bounds.
+   choice inside the D6 bounds. *(Resolved at P0: `DEFAULT_SESSION_TTL_SECS` =
+   3600, src/session.rs.)*
 2. Per-OpId GateContext field mapping under D7 — operation-level facts only;
-   P1 design work constrained by the separation principle (§5.3).
+   P1 design work constrained by the separation principle (§5.3). *(Resolved at
+   P1 2026-12-30: mapping table + hard lines in specs/GUARD_INVENTORY.md;
+   enforced in src/gate.rs via `policy_for` / `mirror_context`.)*
 3. Remote ledger anchoring: out of scope for v1; revisit if T3 residual risk is
    deemed unacceptable.
 

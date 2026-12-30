@@ -126,10 +126,11 @@ pub struct DeclareParams {
 
 #[derive(Debug, Serialize)]
 pub struct DeclareResult {
-    /// Absent when the gate denied.
+    /// Absent unless the gate denied or queued for review.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub capability_id: Option<String>,
-    /// `"granted"` or `"denied"`.
+    /// `"granted"`, `"pending_approval"` (P1: queued via mirror-guard
+    /// concierge — no capability exists), or `"denied"`.
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reason: Option<String>,

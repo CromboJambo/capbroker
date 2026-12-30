@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use crate::adapters::vault::VaultAdapter;
 use crate::capability::CapabilityStore;
 use crate::error::{CapbrokerError, CODE_PARSE_ERROR};
-use crate::gate::{self, GateContext, GateDecision};
+use crate::gate::{GateDecision, GateIntegration};
 use crate::ledger::{EventPayload, Ledger};
 use crate::operation::{contract_for, DisclosurePolicy, OpId};
 use crate::proof::{receipt_bytes, ProofKey};
@@ -50,6 +50,8 @@ pub struct ServerState {
     pub ledger: Mutex<Ledger>,
     pub vault: VaultAdapter,
     pub proof_key: ProofKey,
+    /// P1: canonical mirror-guard seam (D1/D7). Opened fail-closed at startup.
+    pub gate: GateIntegration,
     pub started: Instant,
 }
 
@@ -62,6 +64,7 @@ impl ServerState {
         ledger: Ledger,
         vault: VaultAdapter,
         proof_key: ProofKey,
+        gate: GateIntegration,
     ) -> Self {
         Self {
             config,
@@ -70,6 +73,7 @@ impl ServerState {
             ledger: Mutex::new(ledger),
             vault,
             proof_key,
+            gate,
             started: Instant::now(),
         }
     }
@@ -234,51 +238,84 @@ fn handle_declare(
     params: Value,
 ) -> Result<Value, CapbrokerError> {
     let p: DeclareParams = parse_params(params)?;
+    // Authenticate FIRST (§5.3): the gate is consulted only after the session
+    // has authenticated, and no session material crosses into the gate (D7).
     let session = lock(&state.sessions)?.authenticate(&p.session_token, peer)?;
 
-    // Gate check at the mirror-guard seam (D7: operation-level facts only —
-    // nothing about the session crosses into the gate).
-    let gate_ctx = GateContext {
-        op: &p.op,
-        declared_at: chrono::Utc::now(),
-        correlation_id: p.correlation_id,
-    };
-    if let GateDecision::Denied { reason } = gate::check(&gate_ctx) {
-        // Denied declarations are ledgered too — "asked and refused" is an
-        // auditable distinction (§6). Best-effort: the denial stands even if
-        // the audit write fails.
-        let _ = lock(&state.ledger)?.append(
-            EventPayload::CapabilityDenied {
-                session_id: session.id.to_string(),
-                op: p.op.clone(),
-                reason: reason.clone(),
-            },
-            p.correlation_id,
-        );
-        return Ok(json!(DeclareResult {
-            capability_id: None,
-            status: "denied".into(),
-            reason: Some(reason),
-        }));
+    // P1: the mirror-guard seam decides. Pre-gate contract/schema checks,
+    // provenance anchoring, the canonical gate check, and concierge verdict
+    // translation all live in GateIntegration::declare (src/gate.rs).
+    match state.gate.declare(&p.op, chrono::Utc::now())? {
+        GateDecision::Granted => {
+            let cap = lock(&state.capabilities)?.declare(
+                &session,
+                p.op.clone(),
+                p.ttl_secs,
+                p.one_shot,
+            )?;
+            lock(&state.ledger)?.append(
+                EventPayload::CapabilityAuthorized {
+                    capability_id: cap.id.to_string(),
+                    session_id: session.id.to_string(),
+                    op: cap.op.clone(),
+                    ttl_secs: cap.ttl_secs,
+                    one_shot: cap.one_shot,
+                },
+                p.correlation_id,
+            )?;
+            Ok(json!(DeclareResult {
+                capability_id: Some(cap.id.to_string()),
+                status: "granted".into(),
+                reason: None,
+            }))
+        }
+        GateDecision::PendingApproval {
+            reason,
+            queue_entry_id,
+        } => {
+            // Queued for review, NOT executed (AGENTS.md concierge
+            // enforcement). The durable record is the guard.db pending_queue
+            // entry (persisted by the canonical concierge); this ledger event
+            // is capbroker's cross-reference. Best-effort: a failed audit
+            // write must not un-queue an operation that is already durably
+            // queued.
+            let _ = lock(&state.ledger)?.append(
+                EventPayload::CapabilityPendingApproval {
+                    session_id: session.id.to_string(),
+                    op: p.op.clone(),
+                    reason: reason.clone(),
+                    queue_entry_id: queue_entry_id.clone(),
+                },
+                p.correlation_id,
+            );
+            Ok(json!(DeclareResult {
+                capability_id: None,
+                status: "pending_approval".into(),
+                reason: Some(match &queue_entry_id {
+                    Some(id) => format!("{reason} [guard.db pending_queue entry {id}]"),
+                    None => reason,
+                }),
+            }))
+        }
+        GateDecision::Denied { reason } => {
+            // Denied declarations are ledgered too — "asked and refused" is an
+            // auditable distinction (§6). Best-effort: the denial stands even
+            // if the audit write fails.
+            let _ = lock(&state.ledger)?.append(
+                EventPayload::CapabilityDenied {
+                    session_id: session.id.to_string(),
+                    op: p.op.clone(),
+                    reason: reason.clone(),
+                },
+                p.correlation_id,
+            );
+            Ok(json!(DeclareResult {
+                capability_id: None,
+                status: "denied".into(),
+                reason: Some(reason),
+            }))
+        }
     }
-
-    let cap = lock(&state.capabilities)?.declare(&session, p.op.clone(), p.ttl_secs, p.one_shot)?;
-    lock(&state.ledger)?.append(
-        EventPayload::CapabilityAuthorized {
-            capability_id: cap.id.to_string(),
-            session_id: session.id.to_string(),
-            op: cap.op.clone(),
-            ttl_secs: cap.ttl_secs,
-            one_shot: cap.one_shot,
-        },
-        p.correlation_id,
-    )?;
-
-    Ok(json!(DeclareResult {
-        capability_id: Some(cap.id.to_string()),
-        status: "granted".into(),
-        reason: None,
-    }))
 }
 
 fn handle_invoke(
@@ -298,20 +335,19 @@ fn handle_invoke(
         store.get_for_invoke(&session.id.to_string(), p.capability_id)?
     };
 
-    // 3. Contract + gate re-check at invoke time (fail closed if the registry
-    //    changed between declare and invoke).
+    // 3. Contract re-validation at invoke time (fail closed if the registry
+    //    changed between declare and invoke). The mirror-guard verdict is
+    //    bound to the DECLARE via its provenance anchor; re-running the gate
+    //    here would duplicate or skip action_requests rows — both fail-open
+    //    variants. The capability IS the gate's output: consume it, don't
+    //    re-ask (specs/GUARD_INVENTORY.md).
     let contract = contract_for(&cap.op).ok_or_else(|| {
         CapbrokerError::Denied(format!("unregistered operation: {}", cap.op.name()))
     })?;
-    let gate_ctx = GateContext {
-        op: &cap.op,
-        declared_at: cap.created_at,
-        correlation_id: p.correlation_id,
-    };
-    if gate::check(&gate_ctx) != GateDecision::Granted {
-        return Err(CapbrokerError::Denied(
-            "gate re-check failed at invoke".into(),
-        ));
+    if let Err(e) = cap.op.validate() {
+        return Err(CapbrokerError::Denied(format!(
+            "input schema violation: {e}"
+        )));
     }
     // P0 delivers proofs only; other disclosure policies belong to P1+ ops.
     if contract.disclosure != DisclosurePolicy::ProofOnly {

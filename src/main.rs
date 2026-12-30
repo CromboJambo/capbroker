@@ -1,9 +1,10 @@
 //! capbroker daemon entry point.
 //!
 //! Startup is fail-closed in order: agents registry → vault permissions
-//! (§9.1) → ledger chain verification (§6, corrupt = refuse to run) → HMAC
-//! key → capability rehydration from ledger events. Sessions are never
-//! restored (D2).
+//! (§9.1) → ledger chain verification (§6, corrupt = refuse to run) → guard
+//! database (canonical mirror-guard, D1 — unreachable gate infrastructure =
+//! refuse to run) → HMAC key → capability rehydration from ledger events.
+//! Sessions are never restored (D2).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use ed25519_dalek::VerifyingKey;
 use capbroker::adapters::vault::VaultAdapter;
 use capbroker::capability::CapabilityStore;
 use capbroker::error::CapbrokerError;
+use capbroker::gate::GateIntegration;
 use capbroker::ledger::Ledger;
 use capbroker::proof::ProofKey;
 use capbroker::server::{run, Config, ServerState};
@@ -54,6 +56,12 @@ struct Args {
     #[arg(long)]
     hmac_key_file: Option<PathBuf>,
 
+    /// mirror-guard database (action_requests provenance anchors + concierge
+    /// pending/interrupted queues). Created 0600 if absent; the broker refuses
+    /// to start if it cannot be opened (§5.3, §9.5). Default: next to the ledger.
+    #[arg(long)]
+    guard_db: Option<PathBuf>,
+
     /// Daemon-wide default session TTL in seconds (D6 bounds: 900..=86400).
     #[arg(long, default_value_t = DEFAULT_SESSION_TTL_SECS)]
     session_ttl_secs: u64,
@@ -89,6 +97,12 @@ fn real_main() -> Result<(), CapbrokerError> {
             .map(|p| p.join("hmac.key"))
             .unwrap_or_else(|| PathBuf::from("hmac.key"))
     });
+    let guard_db_path = args.guard_db.unwrap_or_else(|| {
+        ledger_path
+            .parent()
+            .map(|p| p.join("guard.db"))
+            .unwrap_or_else(|| PathBuf::from("guard.db"))
+    });
 
     // 1. Agents registry — out-of-band Ed25519 public keys (§4.1.1).
     let registry = load_agents(&args.agents_file)?;
@@ -111,6 +125,12 @@ fn real_main() -> Result<(), CapbrokerError> {
     if ledger.seq() > 0 {
         tracing::info!(events = ledger.seq(), "ledger replayed");
     }
+
+    // 3b. Guard database (canonical mirror-guard, D1) — fail closed: a broker
+    // that cannot reach its gate infrastructure would deny every declare with
+    // an opaque error, so refuse to start instead (§5.3, §9.5).
+    let gate = GateIntegration::open(&guard_db_path)?;
+    tracing::info!(path = %guard_db_path.display(), "guard database ready");
 
     // 4. Capability rehydration from ledger events (§6). Sessions are NOT
     //    restored (D2): broker restart invalidates all outstanding sessions.
@@ -136,6 +156,7 @@ fn real_main() -> Result<(), CapbrokerError> {
         ledger,
         vault,
         proof_key,
+        gate,
     ));
 
     run(state, &socket_path)

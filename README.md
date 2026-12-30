@@ -17,12 +17,14 @@ model.
 
 ## Status
 
-**P0 — first vertical slice, implemented and tested.** One typed operation
-(`VaultProve`), full session handshake, hash-chained ledger, HMAC proofs,
-typed client. Design decisions D1–D8 are locked in
-[`specs/CAPBROKER_SPEC.md`](specs/CAPBROKER_SPEC.md); the code implements
-them as written. Changes to a decision require a new provenance entry — no
-silent overwrites.
+**P1 — canonical gate integration, implemented and tested.** The P0 vertical
+slice (one typed operation `VaultProve`, full session handshake, hash-chained
+ledger, HMAC proofs, typed client) now routes every `capability.declare`
+through mirror-lab/mirror-guard — the single canonical authorization
+implementation (D1). Design decisions D1–D8 are locked in
+[`specs/CAPBROKER_SPEC.md`](specs/CAPBROKER_SPEC.md); the fork disposition is
+inventoryed in [`specs/GUARD_INVENTORY.md`](specs/GUARD_INVENTORY.md). Changes
+to a decision require a new provenance entry — no silent overwrites.
 
 ## What P0 does
 
@@ -33,8 +35,9 @@ session.challenge(agent_id)  →   issues single-use nonce, bound to your pid
 sign(nonce, ed25519_key)          (key registered out-of-band)
 session.open(sig)             →   verifies, binds session to SO_PEERCRED
                                   + process start-time; ledgered
-capability.declare(op)        →   gate check (mirror-guard seam, D7);
-                                  ledgered granted/denied
+capability.declare(op)        →   canonical mirror-guard gate (D1/D7):
+                                  provenance anchor → check → concierge;
+                                  ledgered granted/pending_approval/denied
 capability.invoke(cap_id)    →   peer re-check → adapter decrypts the age
                                   blob in-memory → zeroizes plaintext →
                                   returns HMAC proof over the receipt.
@@ -61,10 +64,33 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
 - **Expiry is bounded** (D6): 15 min ≤ session TTL ≤ 24 h, enforced at
   `session.open` unconditionally. Default 1 h.
 
-## What P0 deliberately does not do
+## What P1 adds
 
-- No mirror-guard integration yet — the gate seam (`src/gate.rs`) carries an
-  internal policy check with the D7 field mapping reserved; P1 swaps the body.
+- **Canonical gate (D1).** `src/gate.rs` delegates to mirror-guard's
+  `ExecutionGate` + `GateConcierge`: every declare gets a provenance anchor in
+  `guard.db` (`action_requests`), passes the canonical check sequence, and
+  Pending/Interrupted verdicts are durably queued — never executed. The broker
+  refuses to start if guard.db cannot be opened (§5.3 fail-closed).
+- **D7 separation, enforced.** The gate only ever sees operation-level facts:
+  op name, scope binding, declare time, and a contract-derived trust-layer /
+  confidence baseline. `pid` is always `None` — peer-credential material never
+  crosses into the gate. Mapping table + hard lines:
+  [`specs/GUARD_INVENTORY.md`](specs/GUARD_INVENTORY.md).
+- **Review tier.** Contracts that are not (read-only ∧ non-disclosing) map to
+  mirror-guard's quarantined layer → `pending_approval` on the wire, no
+  capability issued. P1 registers no review-tier op yet; the path is
+  unit-tested and goes end-to-end when P2 adds the first one.
+- **Fork inventory (D1 obligation 1).** All 57 files of `crabjar/crates/guard`
+  dispositioned: superseded by canonical mirror-guard, superseded by capbroker
+  machinery, or fork-only with three registered port candidates. Neither
+  implementation was extended (D1 rule 2).
+
+## What P1 deliberately does not do
+
+- No approval-resolution flow yet — queued entries wait in guard.db for an
+  operator; issuing capabilities from resolved approvals is future work.
+- No annealing/retrieval-derived confidence yet (P3): the trust-layer /
+  confidence constants are provisional baselines with provenance comments.
 - No multi-field op scopes, no `AppFill`/browser adapters — those arrive with
   P2. The `OpId` enum and contract registry are built to extend without
   breaking the wire format.
@@ -78,7 +104,7 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
 
 ```sh
 cargo build --workspace
-cargo test --workspace        # 36 unit + 14 acceptance + 4 client tests
+cargo test --workspace        # 46 unit + 14 acceptance + 4 client tests
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -110,8 +136,9 @@ cargo run -p capbroker-client --example live_smoke -- \
 | Path | What |
 |---|---|
 | `specs/CAPBROKER_SPEC.md` | The spec. D1–D8 locked with provenance UUIDs. |
+| `specs/GUARD_INVENTORY.md` | Fork disposition (D1 obligation 1) + D7 mapping table. |
 | `src/session.rs` | Handshake, peer binding, D6 bounds |
-| `src/gate.rs` | Mirror-guard seam (D7: operation facts only) |
+| `src/gate.rs` | Canonical mirror-guard seam (D1/D7: operation facts only) |
 | `src/operation.rs` | Closed `OpId` enum + contract registry |
 | `src/capability.rs` | Per-session namespace, one-shot consumption |
 | `src/ledger.rs` | Append-only hash-chained JSONL |

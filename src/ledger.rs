@@ -65,6 +65,14 @@ pub enum EventPayload {
         op: OpId,
         reason: String,
     },
+    /// Queued for human review via the mirror-guard PendingQueue (P1). No
+    /// capability exists; the durable record is the guard.db queue entry.
+    CapabilityPendingApproval {
+        session_id: String,
+        op: OpId,
+        reason: String,
+        queue_entry_id: Option<String>,
+    },
     OperationExecuted {
         capability_id: String,
         op: OpId,
