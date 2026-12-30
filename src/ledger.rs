@@ -117,6 +117,70 @@ pub struct Ledger {
     last_hash: Option<String>,
 }
 
+/// Result of a read-only chain verification: the parsed events plus the head
+/// hash (sha256 of the last line's canonical bytes).
+#[derive(Debug)]
+pub struct ChainReport {
+    pub events: Vec<LedgerEvent>,
+    pub last_hash: Option<String>,
+}
+
+/// Read-only integrity check: parse every line, verify seq contiguity and
+/// prev_hash linkage. Never creates or writes — safe against a live broker's
+/// ledger without disrupting sessions (D2: a restart would kill them all).
+/// Used by [`Ledger::open`] at startup and by `capbroker-verify` for
+/// post-hoc forensics: T7 detection needs a detector that isn't the broker.
+pub fn verify_chain(path: &Path) -> Result<ChainReport, CapbrokerError> {
+    if !path.exists() {
+        return Err(CapbrokerError::Ledger(format!(
+            "ledger file {} does not exist",
+            path.display()
+        )));
+    }
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut events: Vec<LedgerEvent> = Vec::new();
+    let mut last_hash: Option<String> = None;
+    let mut line = String::new();
+    let mut idx: u64 = 0;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let event: LedgerEvent = serde_json::from_str(trimmed).map_err(|e| {
+            CapbrokerError::Ledger(format!("line {} is not valid JSON: {e}", idx + 1))
+        })?;
+        if event.seq != idx {
+            return Err(CapbrokerError::Ledger(format!(
+                "seq gap at line {}: expected {}, found {}",
+                idx + 1,
+                idx,
+                event.seq
+            )));
+        }
+        match (&event.prev_hash, &last_hash) {
+            (None, None) => {} // genesis
+            (Some(h), Some(prev)) if h == prev => {}
+            _ => {
+                return Err(CapbrokerError::Ledger(format!(
+                    "hash chain break at line {}",
+                    idx + 1
+                )));
+            }
+        }
+        last_hash = Some(sha256_hex(trimmed.as_bytes()));
+        events.push(event);
+        idx += 1;
+    }
+    Ok(ChainReport { events, last_hash })
+}
+
 impl Ledger {
     /// Open (creating if needed) and verify the existing hash chain.
     /// A corrupt ledger is a fail-closed condition: refuse to run (§9.5).
@@ -130,56 +194,21 @@ impl Ledger {
             }
         }
 
-        let mut events: Vec<LedgerEvent> = Vec::new();
-        let mut last_hash: Option<String> = None;
-        if path.exists() {
-            let file = File::open(path)?;
-            let mut reader = BufReader::new(file);
-            let mut line = String::new();
-            let mut idx: u64 = 0;
-            loop {
-                line.clear();
-                let n = reader.read_line(&mut line)?;
-                if n == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(['\n', '\r']);
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let event: LedgerEvent = serde_json::from_str(trimmed).map_err(|e| {
-                    CapbrokerError::Ledger(format!("line {} is not valid JSON: {e}", idx + 1))
-                })?;
-                if event.seq != idx {
-                    return Err(CapbrokerError::Ledger(format!(
-                        "seq gap at line {}: expected {}, found {}",
-                        idx + 1,
-                        idx,
-                        event.seq
-                    )));
-                }
-                match (&event.prev_hash, &last_hash) {
-                    (None, None) => {} // genesis
-                    (Some(h), Some(prev)) if h == prev => {}
-                    _ => {
-                        return Err(CapbrokerError::Ledger(format!(
-                            "hash chain break at line {}",
-                            idx + 1
-                        )));
-                    }
-                }
-                last_hash = Some(sha256_hex(trimmed.as_bytes()));
-                events.push(event);
-                idx += 1;
+        let report = if path.exists() {
+            verify_chain(path)?
+        } else {
+            ChainReport {
+                events: Vec::new(),
+                last_hash: None,
             }
-        }
+        };
 
         let file = OpenOptions::new().append(true).create(true).open(path)?;
         Ok(Self {
             path: path.to_path_buf(),
             file,
-            events,
-            last_hash,
+            events: report.events,
+            last_hash: report.last_hash,
         })
     }
 
@@ -332,6 +361,40 @@ mod tests {
         lines.swap(1, 2);
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         assert!(Ledger::open(&path).is_err());
+    }
+
+    #[test]
+    fn test_verify_chain_reports_intact_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        {
+            let mut ledger = Ledger::open(&path).unwrap();
+            for i in 0..5 {
+                ledger.append(payload(i), None).unwrap();
+            }
+        }
+        let report = verify_chain(&path).unwrap();
+        assert_eq!(report.events.len(), 5);
+        assert!(report.last_hash.is_some(), "head hash present");
+        // The head hash must equal the sha256 of the final line's bytes —
+        // that invariant is what makes the chain verifiable from outside.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let last = text.lines().last().unwrap();
+        assert_eq!(
+            report.last_hash.as_deref(),
+            Some(sha256_hex(last.as_bytes()).as_str())
+        );
+    }
+
+    #[test]
+    fn test_verify_chain_missing_file_errors_without_creating() {
+        // Read-only contract: the standalone verifier must never create a
+        // ledger — a wrong path is a diagnostic, not a side effect.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nope.jsonl");
+        let err = verify_chain(&path).unwrap_err();
+        assert!(matches!(err, CapbrokerError::Ledger(_)), "{err:?}");
+        assert!(!path.exists(), "verify_chain must not create the file");
     }
 
     #[test]

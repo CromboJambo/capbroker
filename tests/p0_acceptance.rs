@@ -1082,6 +1082,99 @@ fn p2_resolve_unknown_queue_id_errors() {
     assert!(stderr.contains("no pending_queue entry"), "{stderr}");
 }
 
+/// Path to a sibling operator binary in the same target dir (see resolve_bin).
+fn verify_bin() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_BIN_EXE_capbroker")).with_file_name("capbroker-verify")
+}
+
+#[test]
+fn p2_operator_tools_queue_view_and_ledger_verify() {
+    let mut rig = TestRig::setup(RigConfig {
+        db_allowlist_mode: Some(0o600),
+        ..Default::default()
+    });
+    rig.start();
+    let session = rig.open_session(None);
+    let mut client = rig.client();
+
+    // Two declares → one pending entry at cycle 2 (D9 dedup).
+    let decl = client
+        .capability_declare(&session.session_token, &db_query_op(), None, None, None)
+        .unwrap();
+    assert_eq!(decl.status, "pending_approval");
+    let queue_id = queue_id_from_reason(&decl.reason.unwrap());
+    let decl2 = client
+        .capability_declare(&session.session_token, &db_query_op(), None, None, None)
+        .unwrap();
+    assert!(decl2.reason.unwrap().contains("cycle 2"));
+
+    let root = rig.ledger_path.parent().unwrap().to_path_buf();
+
+    // --list: the triage view shows the entry with its recursion signal.
+    let list = std::process::Command::new(resolve_bin())
+        .args([
+            "--guard-db",
+            root.join("guard.db").to_str().unwrap(),
+            "--grants-db",
+            root.join("grants.db").to_str().unwrap(),
+            "--list",
+        ])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let out = String::from_utf8_lossy(&list.stdout);
+    assert!(out.contains(&queue_id), "{out}");
+    assert!(out.contains("op=db_query"), "{out}");
+    assert!(out.contains("cycles=2"), "recursion signal visible: {out}");
+    assert!(out.contains("groceries:items:10"), "{out}");
+
+    // capbroker-verify: intact chain against the live ledger (read-only —
+    // no broker restart, sessions survive).
+    let verify = std::process::Command::new(verify_bin())
+        .arg(&rig.ledger_path)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let out = String::from_utf8_lossy(&verify.stdout);
+    assert!(out.contains("ledger intact"), "{out}");
+
+    // Tamper a middle line (valid JSON, wrong bytes — a rewrite, not a
+    // truncation): the chain break must be detected, exit 1.
+    let text = std::fs::read_to_string(&rig.ledger_path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    assert!(lines.len() >= 2, "ledger has multiple events");
+    let mut ev: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+    ev["ts"] = serde_json::Value::String("2020-01-01T00:00:00Z".into());
+    lines[1] = serde_json::to_string(&ev).unwrap();
+    std::fs::write(&rig.ledger_path, lines.join("\n") + "\n").unwrap();
+
+    let verify2 = std::process::Command::new(verify_bin())
+        .arg(&rig.ledger_path)
+        .output()
+        .unwrap();
+    assert!(!verify2.status.success());
+    let err = String::from_utf8_lossy(&verify2.stderr);
+    assert!(err.contains("hash chain break"), "{err}");
+
+    // A wrong path is a diagnostic, never a side effect.
+    let missing = root.join("no-such-ledger.jsonl");
+    let verify3 = std::process::Command::new(verify_bin())
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert!(!verify3.status.success());
+    assert!(
+        String::from_utf8_lossy(&verify3.stderr).contains("does not exist"),
+        "{}",
+        String::from_utf8_lossy(&verify3.stderr)
+    );
+    assert!(!missing.exists(), "verify must not create the ledger");
+}
+
 /// Helper kept out of the test list: ensure a path exists for diagnostics.
 #[allow(dead_code)]
 fn _assert_path(_p: &Path) {}

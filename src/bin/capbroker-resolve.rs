@@ -28,9 +28,10 @@
 //! Usage:
 //! ```sh
 //! capbroker-resolve --guard-db <path> --grants-db <path> <queue-id> [--note TEXT]
+//! capbroker-resolve --guard-db <path> --grants-db <path> --list   # triage view
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use mirror_guard::GuardDb;
@@ -49,9 +50,15 @@ struct Args {
     #[arg(long)]
     grants_db: PathBuf,
 
-    /// pending_queue entry id — from the agent's `pending_approval` reason
-    /// ("... [cycle N; guard.db pending_queue entry <id>]").
-    queue_id: String,
+    /// pending_queue entry id to resolve — from the agent's `pending_approval`
+    /// reason ("... [cycle N; guard.db pending_queue entry <id>]").
+    queue_id: Option<String>,
+
+    /// List live pending entries (with cycle counts, age, and expiry) instead
+    /// of resolving. The operator triage view: what is waiting, how many
+    /// times it has cycled, and how long until the 28-day horizon kills it.
+    #[arg(long, conflicts_with = "queue_id")]
+    list: bool,
 
     /// Optional operator note recorded with the grant (provenance).
     #[arg(long)]
@@ -72,16 +79,23 @@ fn real_main() -> Result<(), CapbrokerError> {
     let guard = GuardDb::open(&args.guard_db)
         .map_err(|e| CapbrokerError::Internal(format!("guard db open failed: {e}")))?;
 
+    if args.list {
+        return list_pending(&guard, &args.grants_db, now);
+    }
+    let queue_id = args.queue_id.as_deref().ok_or_else(|| {
+        CapbrokerError::InvalidParams(
+            "provide a queue entry id to resolve, or --list to inspect the queue".into(),
+        )
+    })?;
+
     // 1. Find the queue entry.
     let entries = guard
         .read_pending_queue()
         .map_err(|e| CapbrokerError::Internal(format!("pending queue read failed: {e}")))?;
     let entry = entries
         .iter()
-        .find(|e| e.id == args.queue_id)
-        .ok_or_else(|| {
-            CapbrokerError::NotFound(format!("no pending_queue entry {}", args.queue_id))
-        })?;
+        .find(|e| e.id == queue_id)
+        .ok_or_else(|| CapbrokerError::NotFound(format!("no pending_queue entry {queue_id}")))?;
 
     // 2. D9 expiry: the review horizon is 28 days, lazily enforced. An expired
     //    entry is dead — granting it would resurrect stale review state. The
@@ -155,7 +169,7 @@ fn real_main() -> Result<(), CapbrokerError> {
     //    durable record).
     guard
         .conn()
-        .execute("DELETE FROM pending_queue WHERE id = ?1", [&args.queue_id])
+        .execute("DELETE FROM pending_queue WHERE id = ?1", [queue_id])
         .map_err(|e| CapbrokerError::Internal(format!("queue removal failed: {e}")))?;
 
     let expires = chrono::DateTime::from_timestamp(grant.expires_at, 0)
@@ -170,5 +184,41 @@ fn real_main() -> Result<(), CapbrokerError> {
         grant.cycles_at_grant
     );
     println!("agent may now re-declare; the declare path auto-proceeds within the window (D9).");
+    Ok(())
+}
+
+/// Operator triage view: live pending entries with the D9 recursion signal
+/// (cycle count from grants.db), age, and expiry horizon. Read-only — nothing
+/// here transitions state; resolution stays an explicit, id-targeted act.
+fn list_pending(guard: &GuardDb, grants_db: &Path, now: i64) -> Result<(), CapbrokerError> {
+    let entries = guard
+        .read_pending_queue()
+        .map_err(|e| CapbrokerError::Internal(format!("pending queue read failed: {e}")))?;
+    if entries.is_empty() {
+        println!("no pending entries");
+        return Ok(());
+    }
+    let grants = GrantStore::open(grants_db)?;
+    println!("pending entries ({}):", entries.len());
+    for e in &entries {
+        // capbroker queues args = [scope_binding]; "-" if absent (foreign entry).
+        let scope = e.args.first().map(String::as_str).unwrap_or("-");
+        let age = now - e.queued_at;
+        let cycles = grants.cycles(&e.action_type, scope)?;
+        let expiry = if age > PENDING_TTL_SECS {
+            "EXPIRED (re-declare supersedes)".to_string()
+        } else {
+            format!("expires in {}d", (PENDING_TTL_SECS - age) / 86400)
+        };
+        println!(
+            "  {} op={} scope={} cycles={} age={}d {}",
+            e.id,
+            e.action_type,
+            scope,
+            cycles,
+            age / 86400,
+            expiry
+        );
+    }
     Ok(())
 }

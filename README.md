@@ -147,6 +147,14 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
   declare → pend → dedup → resolve (real binary) → re-declare → invoke →
   filtered rows, with a non-allowlisted column's value asserted absent.
 
+- **Operator tools.** `capbroker-resolve --list` shows live pending entries
+  with cycle counts, age, and expiry horizon — the triage view for D9 review
+  (read-only; resolution stays an explicit id-targeted act). `capbroker-verify`
+  checks the ledger hash chain without restarting the broker: detection that
+  doesn't kill sessions (D2), safe against a live daemon. Honest residual
+  (T3/T7): rewriting, truncation, and reordering are detectable; fabrication
+  by a compromised broker is not — that needs external anchoring (P3).
+
 ## What P2 deliberately does not do
 
 - No password-manager fill (`NeverDisclose`) or Vaultwarden session holding —
@@ -156,7 +164,7 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
 
 ```sh
 cargo build --workspace
-cargo test --workspace        # 71 unit + 19 acceptance + 4 client tests
+cargo test --workspace        # 73 unit + 20 acceptance + 4 client tests
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -190,6 +198,18 @@ capbroker-resolve \
 It refuses expired entries (>28 days) and entries without a canonical
 provenance anchor; on success it prints the grant id, scope, expiry, and
 cycle count. The agent re-declares to proceed — no session binding involved.
+
+Triage the queue (what's waiting, how many cycles, time to expiry):
+
+```sh
+capbroker-resolve --guard-db /path/to/guard.db --grants-db /path/to/grants.db --list
+```
+
+Verify ledger integrity without touching the broker (read-only, exit 0/1):
+
+```sh
+capbroker-verify /path/to/ledger.jsonl [--tail N]
+```
 
 `db-allowlist.json` (owner-only, 0600) maps database keys to absolute SQLite
 files and per-table column subsets — only listed columns are ever selectable:
@@ -227,7 +247,8 @@ cargo run -p capbroker-client --example live_smoke -- \
 | `src/proof.rs` | HMAC receipt digests (D5) |
 | `src/adapters/vault.rs` | secrets-bridge layout, in-memory decrypt |
 | `src/adapters/db.rs` | P2 DB-query adapter: allowlist, read-only, column-filtered |
-| `src/bin/capbroker-resolve.rs` | D9 operator tool: resolve → pre-grant → re-declare |
+| `src/bin/capbroker-resolve.rs` | D9 operator tool: resolve → pre-grant → re-declare (+ `--list` triage view) |
+| `src/bin/capbroker-verify.rs` | Standalone ledger chain verifier (T7 detection, read-only) |
 | `src/server.rs` | Socket server + dispatch |
 | `capbroker-client/` | Typed client (D8), mock-daemon tests, smoke example |
 
