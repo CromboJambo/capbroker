@@ -20,7 +20,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use zeroize::Zeroize;
 
+use crate::adapters::clipboard::ClipboardHandoff;
 use crate::adapters::db::{DbAdapter, QueryRows};
 use crate::adapters::vault::VaultAdapter;
 use crate::capability::CapabilityStore;
@@ -56,6 +58,8 @@ pub struct ServerState {
     /// D9 grant store — capbroker-owned authorization state (pre-grants +
     /// cycle counts), separate from guard.db: detection ≠ authorization.
     pub grants: GrantStore,
+    /// D10 clipboard handoff for AppFill: bounded auto-clear window.
+    pub clipboard: std::sync::Arc<ClipboardHandoff>,
     pub proof_key: ProofKey,
     /// P1: canonical mirror-guard seam (D1/D7). Opened fail-closed at startup.
     pub gate: GateIntegration,
@@ -72,6 +76,7 @@ impl ServerState {
         vault: VaultAdapter,
         db: DbAdapter,
         grants: GrantStore,
+        clipboard: std::sync::Arc<ClipboardHandoff>,
         proof_key: ProofKey,
         gate: GateIntegration,
     ) -> Self {
@@ -83,6 +88,7 @@ impl ServerState {
             vault,
             db,
             grants,
+            clipboard,
             proof_key,
             gate,
             started: Instant::now(),
@@ -369,12 +375,16 @@ fn handle_invoke(
             "input schema violation: {e}"
         )));
     }
-    // Disclosure gate (D9): ProofOnly delivers proofs; RedactedOutput
+    // Disclosure gate (D9/D10): ProofOnly delivers proofs; RedactedOutput
     // delivers schema-filtered rows — the allowlisted column subset IS the
     // filter, so delivery is structural, never post-hoc redaction.
-    // NeverDisclose/FullResult remain unsupported: no adapter delivers them.
+    // NeverDisclose delivers the proof receipt only (the operation's value
+    // went to the clipboard handoff, D10). FullResult remains unsupported:
+    // no adapter delivers it.
     match contract.disclosure {
-        DisclosurePolicy::ProofOnly | DisclosurePolicy::RedactedOutput => {}
+        DisclosurePolicy::ProofOnly
+        | DisclosurePolicy::RedactedOutput
+        | DisclosurePolicy::NeverDisclose => {}
         other => {
             return Err(CapbrokerError::Denied(format!(
                 "disclosure policy {other:?} not supported"
@@ -386,6 +396,9 @@ fn handle_invoke(
     enum AdapterOutput {
         Proof,
         Rows(QueryRows),
+        /// D10 clipboard handoff: the value went to the session clipboard;
+        /// nothing about it returns (no data field, proof receipt only).
+        Handoff,
     }
     let output = match &cap.op {
         OpId::VaultProve { secret_name } => state
@@ -395,6 +408,15 @@ fn handle_invoke(
         // D9: reachable only after operator resolution + re-declare (the
         // grant elevates the declare; without it no capability can exist).
         OpId::DbQuery { .. } => state.db.query(&cap.op).map(AdapterOutput::Rows),
+        OpId::AppFill { secret_name, .. } => {
+            // D10 handoff: decrypt in-broker, place on the session clipboard
+            // with a bounded auto-clear, zeroize immediately after. The agent
+            // receives only the proof receipt — never the value.
+            let mut value = state.vault.reveal_bytes(secret_name)?;
+            let result = state.clipboard.handoff(&value);
+            value.zeroize();
+            result.map(|_| AdapterOutput::Handoff)
+        }
     };
     let output = match output {
         Ok(o) => o,
@@ -458,6 +480,7 @@ fn handle_invoke(
 
     let (disclosure, data) = match output {
         AdapterOutput::Proof => ("proof_only".to_string(), None),
+        AdapterOutput::Handoff => ("never_disclose".to_string(), None),
         AdapterOutput::Rows(rows) => (
             "redacted_output".to_string(),
             Some(json!({ "columns": rows.columns, "rows": rows.rows })),

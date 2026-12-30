@@ -169,6 +169,11 @@ impl TestRig {
 
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_capbroker"));
+        // Strip graphical-session vars so the daemon can never touch a real
+        // clipboard during tests: AppFill handoff fails honestly (no session)
+        // instead of writing to the developer's actual clipboard.
+        cmd.env_remove("WAYLAND_DISPLAY");
+        cmd.env_remove("DISPLAY");
         cmd.args([
             "--socket-path",
             self.socket_path.to_str().unwrap(),
@@ -1173,6 +1178,84 @@ fn p2_operator_tools_queue_view_and_ledger_verify() {
         String::from_utf8_lossy(&verify3.stderr)
     );
     assert!(!missing.exists(), "verify must not create the ledger");
+}
+
+#[test]
+fn p2_app_fill_review_tier_and_honest_handoff_failure() {
+    let mut rig = TestRig::setup(RigConfig::default());
+    rig.start();
+    let session = rig.open_session(None);
+    let mut client = rig.client();
+
+    let op = capbroker_client::OpId::AppFill {
+        app: "github".into(),
+        field: "password".into(),
+        secret_name: "fixture".into(),
+    };
+
+    // 1. Review tier (D7 mapping: Idempotent → quarantined): the declare
+    //    pends, and the queue entry binds the exact scope triple.
+    let decl = client
+        .capability_declare(&session.session_token, &op, None, None, None)
+        .unwrap();
+    assert_eq!(decl.status, "pending_approval");
+    let reason = decl.reason.clone().unwrap();
+    assert!(reason.contains("cycle 1"), "{reason}");
+
+    let guard_db = rig.ledger_path.parent().unwrap().join("guard.db");
+    let conn = rusqlite::Connection::open(&guard_db).unwrap();
+    let (action_type, args): (String, String) = conn
+        .query_row("SELECT action_type, args FROM pending_queue", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(action_type, "app_fill");
+    // args is the JSON array capbroker queues; the scope triple must be in
+    // there — a grant for this (app, field, secret) binds exactly it (D9).
+    assert!(args.contains("github:password:fixture"), "{args}");
+
+    // 2. D9 resolution is op-agnostic: resolve → re-declare → granted.
+    let queue_id = queue_id_from_reason(&reason);
+    let root = rig.ledger_path.parent().unwrap().to_path_buf();
+    let resolve = std::process::Command::new(resolve_bin())
+        .args([
+            "--guard-db",
+            guard_db.to_str().unwrap(),
+            "--grants-db",
+            root.join("grants.db").to_str().unwrap(),
+            &queue_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        resolve.status.success(),
+        "resolve failed: {}",
+        String::from_utf8_lossy(&resolve.stderr)
+    );
+
+    let decl3 = client
+        .capability_declare(&session.session_token, &op, None, None, None)
+        .unwrap();
+    assert_eq!(decl3.status, "granted", "reason: {:?}", decl3.reason);
+    let cap_id = decl3.capability_id.expect("grant issues a capability");
+
+    // 3. Invoke: the handoff fails honestly — the rig strips graphical-session
+    //    vars, so no clipboard tool is ever spawned and the real clipboard is
+    //    never touched. "Granted but execution failed" is ledgered (§6), and
+    //    the failure reason carries no secret material.
+    let inv = client.capability_invoke(&session.session_token, &cap_id);
+    assert!(
+        inv.is_err(),
+        "handoff must fail without a clipboard session"
+    );
+
+    let ledger_text = std::fs::read_to_string(&rig.ledger_path).unwrap();
+    assert!(ledger_text.contains("operation_failed"), "{ledger_text}");
+    assert!(ledger_text.contains("app_fill"));
+    assert!(
+        ledger_text.contains("clipboard"),
+        "failure reason surfaces honestly: {ledger_text}"
+    );
 }
 
 /// Helper kept out of the test list: ensure a path exists for diagnostics.

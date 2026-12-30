@@ -17,17 +17,17 @@ model.
 
 ## Status
 
-**P2 (partial) — first review-tier op landed.** The P0 vertical slice (one
-typed operation `VaultProve`, full session handshake, hash-chained ledger,
-HMAC proofs, typed client) routes every `capability.declare` through
-mirror-lab/mirror-guard — the single canonical authorization implementation
-(D1). P2 adds the `DbQuery` adapter (user-side DB query, `RedactedOutput`)
-and exercises the review tier end-to-end; password-manager fill and
-Vaultwarden session holding remain future work. Design decisions D1–D8 are
-locked in [`specs/CAPBROKER_SPEC.md`](specs/CAPBROKER_SPEC.md); the fork
-disposition is inventoryed in
-[`specs/GUARD_INVENTORY.md`](specs/GUARD_INVENTORY.md). Changes to a decision
-require a new provenance entry — no silent overwrites.
+**P2 (partial) — review tier exercised end-to-end by two ops.** The P0
+vertical slice (one typed operation `VaultProve`, full session handshake,
+hash-chained ledger, HMAC proofs, typed client) routes every
+`capability.declare` through mirror-lab/mirror-guard — the single canonical
+authorization implementation (D1). P2 adds the `DbQuery` adapter (user-side DB
+query, `RedactedOutput`) and the `AppFill` clipboard handoff (`NeverDisclose`,
+D10), both exercising the review tier end-to-end; Vaultwarden session holding
+remains future work. Design decisions D1–D10 are locked in
+[`specs/CAPBROKER_SPEC.md`](specs/CAPBROKER_SPEC.md); the fork disposition is
+inventoryed in [`specs/GUARD_INVENTORY.md`](specs/GUARD_INVENTORY.md). Changes
+to a decision require a new provenance entry — no silent overwrites.
 
 ## What P0 does
 
@@ -147,6 +147,19 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
   declare → pend → dedup → resolve (real binary) → re-declare → invoke →
   filtered rows, with a non-allowlisted column's value asserted absent.
 
+- **`AppFill` — clipboard handoff (D10).** The second review-tier op: a vault
+  secret goes to the user's session clipboard (`wl-copy` / `xclip`) for pasting
+  into an app field, with a bounded auto-clear
+  (`--clipboard-clear-after-secs`, default 30s). The value never returns to
+  the agent — invoke delivers only the proof receipt (`NeverDisclose`). The
+  broker decrypts in-process (the one path where plaintext leaves an adapter),
+  zeroizes immediately after handoff, and uses generation-counter clears so an
+  overlapping fill never gets its fresh secret cleared early. Honest residual
+  (recorded in D10): until cleared, the clipboard is readable by other apps in
+  the session — the auto-clear window is the bound, which is why every fill
+  grant is a human decision on the exact (app, field, secret) triple. The
+  daemon starts without a graphical session; AppFill then fails honestly at
+  handoff time rather than refusing startup.
 - **Operator tools.** `capbroker-resolve --list` shows live pending entries
   with cycle counts, age, and expiry horizon — the triage view for D9 review
   (read-only; resolution stays an explicit id-targeted act). `capbroker-verify`
@@ -157,14 +170,15 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
 
 ## What P2 deliberately does not do
 
-- No password-manager fill (`NeverDisclose`) or Vaultwarden session holding —
-  the other two P2 adapters from the spec's phase plan.
+- No Vaultwarden session holding — the remaining P2 adapter from the spec's
+  phase plan. (`AppFill`'s clipboard handoff covers the fill path without
+  holding a password-manager session.)
 
 ## Build & test
 
 ```sh
 cargo build --workspace
-cargo test --workspace        # 73 unit + 20 acceptance + 4 client tests
+cargo test --workspace        # 83 unit + 21 acceptance + 4 client tests
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -181,6 +195,7 @@ capbroker \
   --agents-file /path/to/agents.json \
   --db-allowlist /path/to/db-allowlist.json   # optional; P2 db_query
 # --grants-db defaults to next to the ledger (D9 pre-grant store)
+# --clipboard-clear-after-secs defaults to 30 (D10 AppFill auto-clear window)
 ```
 
 `agents.json` maps agent ids to Ed25519 public keys (hex), registered
@@ -236,7 +251,7 @@ cargo run -p capbroker-client --example live_smoke -- \
 
 | Path | What |
 |---|---|
-| `specs/CAPBROKER_SPEC.md` | The spec. D1–D9 locked with provenance UUIDs. |
+| `specs/CAPBROKER_SPEC.md` | The spec. D1–D10 locked with provenance UUIDs. |
 | `specs/GUARD_INVENTORY.md` | Fork disposition (D1 obligation 1) + D7 mapping table. |
 | `src/session.rs` | Handshake, peer binding, D6 bounds |
 | `src/gate.rs` | Canonical mirror-guard seam (D1/D7: operation facts only) |
@@ -247,6 +262,7 @@ cargo run -p capbroker-client --example live_smoke -- \
 | `src/proof.rs` | HMAC receipt digests (D5) |
 | `src/adapters/vault.rs` | secrets-bridge layout, in-memory decrypt |
 | `src/adapters/db.rs` | P2 DB-query adapter: allowlist, read-only, column-filtered |
+| `src/adapters/clipboard.rs` | D10 clipboard handoff: session mechanism + bounded auto-clear |
 | `src/bin/capbroker-resolve.rs` | D9 operator tool: resolve → pre-grant → re-declare (+ `--list` triage view) |
 | `src/bin/capbroker-verify.rs` | Standalone ledger chain verifier (T7 detection, read-only) |
 | `src/server.rs` | Socket server + dispatch |

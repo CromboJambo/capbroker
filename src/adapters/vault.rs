@@ -61,12 +61,29 @@ impl VaultAdapter {
     /// in-memory. The plaintext is zeroized before this function returns; it
     /// influences no recorded byte (D5).
     pub fn prove_access(&self, secret_name: &str) -> Result<(), CapbrokerError> {
+        let mut plaintext = self.decrypt_raw(secret_name)?;
+        // The value influenced nothing observable; zeroize and drop.
+        plaintext.zeroize();
+        Ok(())
+    }
+
+    /// `AppFill` handoff (D10): decrypt and return the value for broker-side
+    /// clipboard handoff. This is the only capbroker path where plaintext
+    /// leaves an adapter — the trust boundary is the broker process itself,
+    /// and the caller owns zeroization after the handoff completes. Proof
+    /// issuance still binds to receipt bytes, never to this value (D5).
+    pub fn reveal_bytes(&self, secret_name: &str) -> Result<Vec<u8>, CapbrokerError> {
+        self.decrypt_raw(secret_name)
+    }
+
+    /// Shared decrypt path: read the age blob, parse the identity fresh per
+    /// operation (keys are not held in memory between operations), decrypt
+    /// in-memory. The AEAD tag check is what gates both prove and reveal.
+    fn decrypt_raw(&self, secret_name: &str) -> Result<Vec<u8>, CapbrokerError> {
         let path = self.secret_path(secret_name)?;
         let ciphertext = std::fs::read(&path).map_err(|_| {
             CapbrokerError::Adapter(format!("secret '{secret_name}' not found in vault"))
         })?;
-        // Identity is re-parsed per operation: keys are not held in memory
-        // between operations.
         let contents = std::fs::read_to_string(&self.identity_path)
             .map_err(|_| CapbrokerError::Adapter("vault identity file unreadable".into()))?;
         let identity = contents
@@ -75,15 +92,12 @@ impl VaultAdapter {
             .map_err(|_| {
                 CapbrokerError::Adapter("identity file is not a valid age X25519 secret key".into())
             })?;
-        let mut plaintext = age::decrypt(&identity, &ciphertext).map_err(|_| {
+        age::decrypt(&identity, &ciphertext).map_err(|_| {
             CapbrokerError::Adapter(
                 "decryption failed: identity cannot open this secret or the blob is corrupt"
                     .to_string(),
             )
-        })?;
-        // The value influenced nothing observable; zeroize and drop.
-        plaintext.zeroize();
-        Ok(())
+        })
     }
 
     /// Defense in depth: resolve `<vault_dir>/secrets/<name>.age` and verify
@@ -142,6 +156,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (adapter, _) = setup_vault(dir.path(), b"s3cret-value");
         assert!(adapter.prove_access("fixture").is_ok());
+    }
+
+    #[test]
+    fn test_reveal_bytes_returns_plaintext_for_handoff() {
+        // D10: the AppFill path returns the value for broker-side clipboard
+        // handoff. Same decrypt discipline (AEAD tag gates it); the caller
+        // owns zeroization.
+        let dir = tempfile::tempdir().unwrap();
+        let (adapter, _) = setup_vault(dir.path(), b"s3cret-value");
+        let mut value = adapter.reveal_bytes("fixture").unwrap();
+        assert_eq!(value, b"s3cret-value");
+        value.zeroize();
+    }
+
+    #[test]
+    fn test_reveal_bytes_fails_on_missing_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adapter, _) = setup_vault(dir.path(), b"v");
+        assert!(adapter.reveal_bytes("nonexistent").is_err());
     }
 
     #[test]

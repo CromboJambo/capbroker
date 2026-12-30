@@ -9,10 +9,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use ed25519_dalek::VerifyingKey;
 
+use capbroker::adapters::clipboard::{ClipboardHandoff, SessionClipboard};
 use capbroker::adapters::db::DbAdapter;
 use capbroker::adapters::vault::VaultAdapter;
 use capbroker::capability::CapabilityStore;
@@ -77,6 +79,14 @@ struct Args {
     /// opened (§5.3 discipline). Default: next to the ledger.
     #[arg(long)]
     grants_db: Option<PathBuf>,
+
+    /// D10 auto-clear window for AppFill clipboard handoffs: seconds a secret
+    /// stays on the session clipboard before the broker clears it. This is
+    /// the bound on the documented residual (clipboard briefly readable by
+    /// other apps). Provenance: set_at 2026-12-30, reason "D10 bounded
+    /// exposure window — user decision", source "specs/CAPBROKER_SPEC.md D10".
+    #[arg(long, default_value_t = 30)]
+    clipboard_clear_after_secs: u64,
 
     /// Daemon-wide default session TTL in seconds (D6 bounds: 900..=86400).
     #[arg(long, default_value_t = DEFAULT_SESSION_TTL_SECS)]
@@ -171,6 +181,20 @@ fn real_main() -> Result<(), CapbrokerError> {
     let grants = GrantStore::open(&grants_db_path)?;
     tracing::info!(path = %grants_db_path.display(), "grant store ready");
 
+    // 3d. Clipboard handoff (D10) — AppFill places secrets on the session
+    //     clipboard with a bounded auto-clear. The daemon starts without a
+    //     graphical session; AppFill then fails honestly at handoff time
+    //     (no startup refusal — other ops don't need it).
+    if args.clipboard_clear_after_secs < 1 {
+        return Err(CapbrokerError::InvalidParams(
+            "--clipboard-clear-after-secs must be >= 1".into(),
+        ));
+    }
+    let clipboard = Arc::new(ClipboardHandoff::new(
+        Arc::new(SessionClipboard),
+        Duration::from_secs(args.clipboard_clear_after_secs),
+    ));
+
     // 4. Capability rehydration from ledger events (§6). Sessions are NOT
     //    restored (D2): broker restart invalidates all outstanding sessions.
     let mut capabilities = CapabilityStore::default();
@@ -196,6 +220,7 @@ fn real_main() -> Result<(), CapbrokerError> {
         vault,
         db,
         grants,
+        clipboard,
         proof_key,
         gate,
     ));

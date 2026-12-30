@@ -175,6 +175,46 @@ boundary structural instead of contractual.
 the allowlisted column subset — schema filtering is structural (explicit column
 list), never post-hoc redaction. The proof still rides along (four facts, D5).
 
+### D10 — AppFill: clipboard handoff with bounded auto-clear
+
+**Selection (fixed 2026-12-30):** `AppFill` hands a vault secret to the user's
+session clipboard for pasting into an app field; the value **never returns to
+the agent** (`NeverDisclose`), and the broker schedules a **bounded auto-clear**
+(`--clipboard-clear-after-secs`, default 30s). Contract: `NeverDisclose` +
+`Idempotent` → review tier per the D7 mapping — every fill grant is a human
+decision with a bounded window, and the D9 resolution flow is op-agnostic
+(pend → resolve → re-declare under grant).
+
+**Mechanism:**
+
+1. **In-broker decrypt**: `VaultAdapter::reveal_bytes` is the only capbroker
+   path where plaintext leaves an adapter (AEAD tag still gates it; proof
+   issuance binds to receipt bytes, never the value — D5 intact). The server
+   zeroizes the buffer immediately after handoff returns.
+2. **Session clipboard**: `wl-copy` on Wayland, `xclip -selection clipboard`
+   on X11, detected per-operation from the session environment. The daemon
+   starts without a graphical session — AppFill then fails honestly at handoff
+   time ("no clipboard session available") rather than refusing startup; other
+   ops don't need it.
+3. **Generation-counter clears**: each fill increments a counter; the clearer
+   thread fires only if its generation is still current, so an overlapping fill
+   never gets its fresh secret cleared early by a stale timer. A failed `set`
+   spawns no clearer (nothing is on the clipboard). Non-UTF-8 secrets are
+   rejected — the text clipboard carries text.
+
+**Honest residual (recorded, not hidden):** until cleared, the clipboard content
+is readable by other apps in the session. `NeverDisclose` holds for the
+broker's return path — not for the clipboard itself. The auto-clear window is
+the bound on that exposure; a failed clear is logged (`tracing::warn`, never
+silent) and bounded further by the next fill or session end. This residual is
+why AppFill is review-tier: a human decides each (app, field, secret) triple,
+and the scope binding carries the exact triple into the grant.
+
+**Test isolation:** acceptance rigs strip `WAYLAND_DISPLAY`/`DISPLAY`, so
+handoff fails honestly under test and no test ever touches a real clipboard;
+the mechanism logic (set/clear ordering, generation semantics, UTF-8 gate) is
+covered by unit tests against an in-memory recorder.
+
 ## 4. Session model
 
 ### 4.1 Handshake
@@ -519,7 +559,9 @@ typed-client timing (D8). Remaining:
 
 ---
 
-*Provenance: decisions D1–D5 fixed 2026-12-29, D6–D8 fixed 2026-12-30 (UUIDs in
-§3). Fork finding recorded 2026-12-29 against `crabjar/crates/guard` @ bfc1bd9
-and `mirror-lab/mirror-guard` @ 148ba3ad. Any change to a decision requires a new
-provenance entry appended here — no silent overwrites.*
+*Provenance: decisions D1–D5 fixed 2026-12-29, D6–D10 fixed 2026-12-30 (UUIDs
+in §3; D9 `05637f5b-eadb-49a3-a24a-f101464bb207`, D10
+`2a153aa8-ba7c-46a1-9fc1-880425a33f0c`). Fork finding recorded 2026-12-29
+against `crabjar/crates/guard` @ bfc1bd9 and `mirror-lab/mirror-guard` @
+148ba3ad. Any change to a decision requires a new provenance entry appended
+here — no silent overwrites.*

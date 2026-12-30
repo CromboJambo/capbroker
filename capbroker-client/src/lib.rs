@@ -62,6 +62,14 @@ pub enum OpId {
         table: String,
         limit: u32,
     },
+    /// Hand a vault secret to the user's clipboard for pasting (P2, D10).
+    /// The value never returns to the agent; only the proof receipt does.
+    /// Mirrors `capbroker::operation::OpId::AppFill`.
+    AppFill {
+        app: String,
+        field: String,
+        secret_name: String,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]

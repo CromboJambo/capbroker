@@ -30,6 +30,17 @@ pub enum OpId {
         table: String,
         limit: u32,
     },
+    /// Hand a vault secret to the user's clipboard for pasting into an app
+    /// (P2, D10). The value never returns to the agent (`NeverDisclose`);
+    /// the broker copies it, schedules a bounded auto-clear, and returns only
+    /// the proof receipt. `app`/`field` are audit labels (identifier charset)
+    /// naming the intended destination — under clipboard handoff they bind
+    /// the D9 grant scope, they do not address a field mechanically.
+    AppFill {
+        app: String,
+        field: String,
+        secret_name: String,
+    },
 }
 
 impl OpId {
@@ -38,6 +49,7 @@ impl OpId {
         match self {
             OpId::VaultProve { .. } => "vault_prove",
             OpId::DbQuery { .. } => "db_query",
+            OpId::AppFill { .. } => "app_fill",
         }
     }
 
@@ -53,6 +65,13 @@ impl OpId {
                 table,
                 limit,
             } => format!("{database}:{table}:{limit}"),
+            // The exact triple binds the D9 grant: a grant for (github,
+            // password, x) does not elevate a fill of (gmail, totp, y).
+            OpId::AppFill {
+                app,
+                field,
+                secret_name,
+            } => format!("{app}:{field}:{secret_name}"),
         }
     }
 
@@ -79,6 +98,18 @@ impl OpId {
                     ));
                 }
                 Ok(())
+            }
+            // App/field are labels, not addresses — but they ride the scope
+            // binding, the ledger, and the gate payload, so they carry the
+            // same identifier discipline (injective scope, safe display).
+            OpId::AppFill {
+                app,
+                field,
+                secret_name,
+            } => {
+                check_identifier(app, "app")?;
+                check_identifier(field, "field")?;
+                check_identifier(secret_name, "secret_name")
             }
         }
     }
@@ -154,6 +185,15 @@ pub fn contract_for(op: &OpId) -> Option<OperationContract> {
             disclosure: DisclosurePolicy::RedactedOutput,
             side_effect: SideEffectPolicy::ReadOnly,
         }),
+        OpId::AppFill { .. } => Some(OperationContract {
+            // The credential goes to the clipboard for the human to paste;
+            // nothing about its value returns to the agent (D10). Not
+            // read-only — the handoff writes the session clipboard — so the
+            // D7 mapping tiers it to review: every fill grant is a human
+            // decision with a bounded window.
+            disclosure: DisclosurePolicy::NeverDisclose,
+            side_effect: SideEffectPolicy::Idempotent,
+        }),
     }
 }
 
@@ -172,6 +212,14 @@ mod tests {
             database: database.into(),
             table: table.into(),
             limit,
+        }
+    }
+
+    fn fill(app: &str, field: &str, secret: &str) -> OpId {
+        OpId::AppFill {
+            app: app.into(),
+            field: field.into(),
+            secret_name: secret.into(),
         }
     }
 
@@ -203,7 +251,11 @@ mod tests {
         // Every OpId variant must have a registered contract (fail-closed:
         // an unregistered op is denied, but that should be a build-time bug,
         // not a runtime surprise).
-        let all = vec![prove("fixture"), query("groceries", "items", 10)];
+        let all = vec![
+            prove("fixture"),
+            query("groceries", "items", 10),
+            fill("github", "password", "gh-pat"),
+        ];
         for op in &all {
             assert!(
                 contract_for(op).is_some(),
@@ -272,6 +324,57 @@ mod tests {
         assert_eq!(json["database"], "groceries");
         assert_eq!(json["table"], "items");
         assert_eq!(json["limit"], 10);
+        let back: OpId = serde_json::from_value(json).unwrap();
+        assert_eq!(back, op);
+    }
+
+    #[test]
+    fn test_app_fill_contract_is_never_disclose_idempotent() {
+        let contract = contract_for(&fill("github", "password", "gh-pat")).expect("registered");
+        assert_eq!(contract.disclosure, DisclosurePolicy::NeverDisclose);
+        assert_eq!(contract.side_effect, SideEffectPolicy::Idempotent);
+    }
+
+    #[test]
+    fn test_app_fill_scope_binds_exact_triple() {
+        // D9 grants bind (op, scope): any of the three fields differing must
+        // produce a different scope string. ':' is excluded from the
+        // identifier charset, so the encoding is injective.
+        let base = fill("github", "password", "gh-pat");
+        assert_eq!(base.scope_binding(), "github:password:gh-pat");
+        assert_ne!(
+            base.scope_binding(),
+            fill("gmail", "password", "gh-pat").scope_binding()
+        );
+        assert_ne!(
+            base.scope_binding(),
+            fill("github", "totp", "gh-pat").scope_binding()
+        );
+        assert_ne!(
+            base.scope_binding(),
+            fill("github", "password", "other").scope_binding()
+        );
+    }
+
+    #[test]
+    fn test_app_fill_validate_rejects_bad_labels() {
+        // Labels ride the scope binding and ledger display: identifier
+        // discipline applies (no spaces, no control chars, bounded length).
+        assert!(fill("github", "password", "gh-pat").validate().is_ok());
+        assert!(fill("Google Chrome", "password", "x").validate().is_err());
+        assert!(fill("github", "pass word", "x").validate().is_err());
+        assert!(fill("github", "password", "../escape").validate().is_err());
+        assert!(fill("", "password", "x").validate().is_err());
+    }
+
+    #[test]
+    fn test_app_fill_serde_round_trip_is_tagged() {
+        let op = fill("github", "password", "gh-pat");
+        let json = serde_json::to_value(&op).unwrap();
+        assert_eq!(json["op"], "app_fill");
+        assert_eq!(json["app"], "github");
+        assert_eq!(json["field"], "password");
+        assert_eq!(json["secret_name"], "gh-pat");
         let back: OpId = serde_json::from_value(json).unwrap();
         assert_eq!(back, op);
     }
