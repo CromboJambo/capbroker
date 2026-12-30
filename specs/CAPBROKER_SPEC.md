@@ -1,6 +1,6 @@
 # capbroker — Capability Broker Specification
 
-**Status:** Draft v2 — decisions D1–D8 locked (2026-12-29 / 2026-12-30), pending threat-model review
+**Status:** Implemented — P0–P3 landed (76893e8, e4b2f56, 41b25cb, 6ee2f5d, e690f9e, 2d0a147; anchoring scope 82e0bfc); verified 2026-12-30 via repo-consolidation digest
 **Repo:** standalone (`/home/crombo/projects/active/capbroker`), independently buildable and testable
 **Sibling to:** riod (resource supervision) — *not* a module of it
 
