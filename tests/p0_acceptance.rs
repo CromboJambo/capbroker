@@ -1311,6 +1311,112 @@ fn p3_outcome_recorded_and_projected_end_to_end() {
     assert!(payload.contains("\"successes\":1"), "{payload}");
 }
 
+/// P3 thread 2 end-to-end: real broker ledger → anchor tailer → mirror-log
+/// copy → comparison. Uses a DB-writing Ingest (the unit tests cover the CLI
+/// spawn itself); this test pins the pipeline against a REAL chain-verifiable
+/// ledger produced by the daemon, including tamper detection on the external
+/// copy.
+#[test]
+fn p3_anchor_pipeline_end_to_end() {
+    let mut rig = TestRig::setup(RigConfig::default());
+    rig.start();
+    let session = rig.open_session(None);
+    let mut client = rig.client();
+
+    // Real ops produce a real ledger (genesis, seqs, chain hashes).
+    let op = prove("fixture");
+    let decl = client
+        .capability_declare(&session.session_token, &op, None, None, None)
+        .unwrap();
+    assert_eq!(decl.status, "granted");
+    let cap_id = decl.capability_id.unwrap();
+    client
+        .capability_invoke(&session.session_token, &cap_id)
+        .unwrap();
+
+    // Hand-built mirror-log schema (matches mirror-log's events table; the
+    // stable small subset the tailer reads/writes).
+    let dir = tempfile::tempdir().unwrap();
+    let ml_db = dir.path().join("mirror.db");
+    let conn = rusqlite::Connection::open(&ml_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE events (
+            id TEXT PRIMARY KEY,
+            timestamp INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            content TEXT NOT NULL,
+            meta TEXT,
+            ingested_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            content_hash TEXT
+        );",
+    )
+    .unwrap();
+
+    struct DbIngest<'a>(&'a rusqlite::Connection);
+    impl capbroker::anchor::Ingest for DbIngest<'_> {
+        fn append(
+            &self,
+            source: &str,
+            meta: &str,
+            line: &[u8],
+        ) -> Result<(), capbroker::anchor::AnchorError> {
+            self.0
+                .execute(
+                    "INSERT INTO events (id, timestamp, source, content, meta) \
+                     VALUES (?1, unixepoch(), ?2, ?3, ?4)",
+                    rusqlite::params![
+                        uuid::Uuid::new_v4().to_string(),
+                        source,
+                        String::from_utf8_lossy(line),
+                        meta
+                    ],
+                )
+                .map_err(|e| capbroker::anchor::AnchorError::Ingest(e.to_string()))?;
+            Ok(())
+        }
+    }
+
+    let ingest = DbIngest(&conn);
+    const SRC: &str = "capbroker-ledger";
+    const META: &str = r#"{"broker":"capbroker"}"#;
+
+    // First pass anchors everything.
+    let stats =
+        capbroker::anchor::anchor_once(&rig.ledger_path, &ingest, SRC, META, &conn).unwrap();
+    assert!(stats.ingested > 0, "expected events anchored");
+
+    // Idempotent re-run: nothing new (resume via json_extract on content).
+    let stats2 =
+        capbroker::anchor::anchor_once(&rig.ledger_path, &ingest, SRC, META, &conn).unwrap();
+    assert_eq!(stats2.ingested, 0);
+    assert_eq!(stats2.already_anchored, stats.ingested);
+
+    // Comparison: clean through the anchored horizon.
+    let report = capbroker::anchor::compare(&rig.ledger_path, &conn, SRC).unwrap();
+    assert!(report.is_clean(), "{:?}", report.divergences);
+    assert!(report.unanchored_tail.is_empty());
+    assert_eq!(report.broker_events, report.external_events);
+
+    // Tamper one external row IN PLACE — same seq, divergent bytes (json_set
+    // keeps the row's identity intact) → precisely one HashMismatch finding.
+    conn.execute(
+        "UPDATE events SET content = json_set(content, '$.tampered', json('true')) \
+         WHERE id = (SELECT id FROM events WHERE source = ?1 LIMIT 1)",
+        [SRC],
+    )
+    .unwrap();
+    let report2 = capbroker::anchor::compare(&rig.ledger_path, &conn, SRC).unwrap();
+    assert!(!report2.is_clean(), "tampered external copy must diverge");
+    let divs = &report2.divergences;
+    assert!(
+        matches!(
+            divs[..],
+            [capbroker::anchor::Divergence::HashMismatch { .. }]
+        ),
+        "{divs:?}"
+    );
+}
+
 /// Helper kept out of the test list: ensure a path exists for diagnostics.
 #[allow(dead_code)]
 fn _assert_path(_p: &Path) {}

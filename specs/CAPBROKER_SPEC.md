@@ -70,6 +70,9 @@ entries — no silent overwrites.
 | D7 | Authn/authz mapping separation | No shared mapping between session authentication and gate context; GateContext carries operation-level policy facts only, never session/auth material | `466dea14-5423-4b6c-a4c9-7b34fa59af5c` |
 | D8 | Typed client timing | `capbroker-client` (typed Rust client, riod-client pattern) ships in P0 | `66391132-d73f-4ad2-aa90-3b5ed6023a01` |
 | D9 | Approval resolution for review-tier ops | Re-declare model; 28-day pending horizon; cycle-aware dedup over effort reproduction | `05637f5b-eadb-49a3-a24a-f101464bb207` |
+| D10 | AppFill credential handoff | Clipboard handoff with bounded auto-clear; agent never receives the value | `2a153aa8-ba7c-46a1-9fc1-880425a33f0c` |
+| D11 | Preference projection | Outcomes recorded canonically, projected as assumptions-with-doubt; never modulates the verdict | `a98ca378-2576-4fc2-a952-c1a727433a55` |
+| D12 | External anchoring | Pull tailer under separate uid + ACL; verbatim copy via mirror-log CLI; divergence reporting, gaps are security events | `b6852f6a-bd87-4abc-b9b9-7b0a9ab2de5a` |
 
 ### D1 — Canonical guard: mirror-lab/mirror-guard, with a recorded fork obligation
 
@@ -263,6 +266,46 @@ canonical graph: a D1 rule-2 conversation requiring its own provenance entry,
 not a unilateral implementation.
 
 UUID `a98ca378-2576-4fc2-a952-c1a727433a55`.
+
+### D12 — External anchoring: mirror-log ingestion as a derived audit copy
+
+**Selection:** a pull tailer (`capbroker-anchor`) runs under its own uid, reads
+the broker ledger via ACL, and appends verbatim JSONL lines to mirror-log
+through mirror-log's own CLI `append` path (per-event spawn; zero new capbroker
+deps). Resume is self-describing: max anchored seq is queried out of mirror-log
+itself — no state file to lose. Comparison extends the read-only verifier
+(`capbroker-verify --compare-mirror-log`); divergence classes are reported,
+gaps are security events — stop and report, never silently resync.
+
+**Rationale:** custody separation is the strongest local detection property —
+a compromised broker process cannot kill or rewrite a tailer running under a
+different uid (§2 signal #1 of the scope doc). Pull over push: no availability
+coupling (mirror-log outage is not a broker problem) and the broker keeps zero
+runtime dependency on mirror-log (D4 cleanliness). CLI boundary over lib dep:
+mirror-log's unconditional deps (tokio, async-honesty, mirror-kernel) would
+otherwise drag into capbroker; the process boundary is itself custody-friendly.
+Format knowledge stays in capbroker (user ruling): the tailer lives in this
+repo; a generic connector is rejected until a second consumer justifies one.
+
+**Boundary:** mirror-log stays derived (D4) — the tailer never writes the
+broker ledger, comparison reports and never repairs, rehydration remains
+broker-ledger-only. The tailer never creates the mirror-log db (a missing db
+is an honest error with a hint). `Stdin`/`Add` are staging flows and are
+disqualified for verbatim audit copies; only `append` appends directly.
+
+**Honest residual:** an attacker with write access to *both* the broker ledger
+and the mirror-log store, running long enough to suppress ingestion without
+triggering silence alarms, can still fabricate undetected. Anchoring converts
+T3's "fabrication is undetectable" into "detectable unless custody separation
+AND silence monitoring are defeated simultaneously." That refinement is
+recorded as an amendment to T3 — a new provenance entry, not a silent
+overwrite. Remote head anchoring (§13.3) remains the only true independence
+for signal #1 and stays deferred.
+
+*Provenance: set_at 2026-12-30, reason "P3 thread 2 — mirror-log ingestion &
+external anchoring", source "user rulings on specs/P3_ANCHORING_SCOPE.md §7;
+Inc 0 findings (dep weight, CLI surface, dedup behavior, riod format, stale
+binary)". UUID `b6852f6a-bd87-4abc-b9b9-7b0a9ab2de5a`.*
 
 ## 4. Session model
 
@@ -504,6 +547,14 @@ residual risk (stated, not hidden).
   consistent ledger events (hash chain detects rewriting, not fabrication). This
   is the crown-jewel risk; honest statement: capbroker's compromise is catastrophic
   but bounded in time and detectable after the fact.
+- **Amendment (D12, 2026-12-30):** external anchoring is now implemented
+  (`capbroker-anchor` tailer + `capbroker-verify --compare-mirror-log`; see
+  specs/P3_ANCHORING_SCOPE.md). The residual above is refined, not removed: with
+  a custody-separated tailer (own uid, ACL read) and silence monitoring,
+  fabrication becomes detectable unless the attacker defeats custody separation
+  AND silence monitoring simultaneously. What remains undetectable — an attacker
+  with write access to both stores who suppresses ingestion within alarm bounds —
+  is stated honestly in D12. New provenance entry; no silent overwrite.
 
 ### T4. Malicious application response
 - **Mitigation:** app responses are untrusted input; `output_schema` +
@@ -616,10 +667,12 @@ typed-client timing (D8). Remaining:
 
 ---
 
-*Provenance: decisions D1–D5 fixed 2026-12-29, D6–D11 fixed 2026-12-30 (UUIDs
+*Provenance: decisions D1–D5 fixed 2026-12-29, D6–D12 fixed 2026-12-30 (UUIDs
 in §3; D9 `05637f5b-eadb-49a3-a24a-f101464bb207`, D10
 `2a153aa8-ba7c-46a1-9fc1-880425a33f0c`, D11
-`a98ca378-2576-4fc2-a952-c1a727433a55`). Fork finding recorded 2026-12-29
-against `crabjar/crates/guard` @ bfc1bd9 and `mirror-lab/mirror-guard` @
-148ba3ad. Any change to a decision requires a new provenance entry appended
-here — no silent overwrites.*
+`a98ca378-2576-4fc2-a952-c1a727433a55`, D12
+`b6852f6a-bd87-4abc-b9b9-7b0a9ab2de5a`). T3 residual amended 2026-12-30 under
+D12 (new entry appended — no silent overwrite). Fork finding recorded
+2026-12-29 against `crabjar/crates/guard` @ bfc1bd9 and
+`mirror-lab/mirror-guard` @ 148ba3ad. Any change to a decision requires a new
+provenance entry appended here — no silent overwrites.*

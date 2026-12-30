@@ -18,6 +18,7 @@
 //! entry — no silent overwrites.
 
 pub mod adapters;
+pub mod anchor;
 pub mod capability;
 pub mod error;
 pub mod gate;

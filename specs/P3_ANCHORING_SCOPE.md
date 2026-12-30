@@ -1,7 +1,7 @@
 # P3 Thread 2 Scope — Mirror-Log Ingestion & External Anchoring
 
-**Status:** SCOPE — pending user decisions (§7). No D-number assigned yet;
-decisions fix after §7 is settled, per the provenance discipline.
+**Status:** IMPLEMENTED — Inc 0–2 landed (§6); user rulings recorded in §7;
+decision record D12 in CAPBROKER_SPEC.md.
 **Date:** 2026-12-30. **Relates to:** CAPBROKER_SPEC.md §6 (ledger integrity),
 §10 T3/T7 (threat residuals), §11 P3 ("mirror-log ingestion of both broker
 ledgers for cross-system audit queries"), §13.3 (remote anchoring, deferred).
@@ -100,13 +100,27 @@ mirror-log's `events` table carries `meta TEXT` (JSON) and sets
   its own when that thread lands).
 - `content` = the canonical JSONL line **verbatim** (faithful copy; mirror-log's
   own `content_hash` covers integrity of the copy).
-- `meta` = `{"broker": "capbroker", "seq": N, "prev_hash": "<hex|null>",
-  "event_hash": "<sha256 of the canonical line>"}` — chain fields in meta make
-  divergence queries O(1) without re-parsing content.
+- `meta` = `{"broker": "capbroker"}` per event. Chain data needs no stored
+  copy: capbroker lines carry `seq` natively, so resume and matching are
+  `json_extract(content, '$.seq')` queries; `event_hash` is a
+  comparison-time recomputation — byte equality against the verbatim copy IS
+  the hash check (capbroker chains on sha256 of the line bytes minus the
+  trailing newline).
 
-Batching: `append_batch_with_receipts` (busy-retry + transaction already
-built in). Atomic batches mean resume-from-max-anchored-seq is safe against
-partial failures.
+**Ingest path (Inc 0 finding):** one spawn per event —
+`mirror-log --db <db> append --source <src> --meta <meta> '<content>'`.
+The `stdin` command is disqualified: it routes through the chunking pipeline
+and stages events into a CWD-relative `staging/` directory for approval —
+transformation + side effects, wrong tool for a verbatim audit copy. Audit
+volume (human-scale ops) makes per-event spawns negligible; a mid-run failure
+is self-healing because resume lives in the mirror-log db itself.
+
+**Dedup caveat:** mirror-log's `append` is a plain INSERT — it does NOT dedup
+(`is_duplicate()` exists but the append path never calls it). Re-ingestion
+would duplicate rows; the tailer's seq-skip against max-anchored-seq is what
+keeps re-runs idempotent. compare() treats duplicate identical rows for a seq
+as clean (the crash-between-commit-and-exit edge), so the residual is handled
+honestly rather than papered over.
 
 ### 3.3 Gap handling — gaps are security events, not noise
 
@@ -142,7 +156,7 @@ Exit 0 clean / 1 divergence — same discipline as the existing verifier.
 | Decision | Options | Recommendation | Why |
 |----------|---------|----------------|-----|
 | Push vs pull | inline push from broker / separate tailer | **pull tailer** | §3.1 — coupling + custody |
-| Ingest mechanism | mirror-log lib path-dep / CLI subprocess (`mirror-log append`) | **lib path-dep, default features** | `default = []` confirmed — no tokenizers/reqwest drag; precedent: mirror-guard path dep (D1 discipline). Final check in Inc 0 (base dep weight vs capbroker's existing rusqlite/serde/sha2) |
+| Ingest mechanism | mirror-log lib path-dep / CLI subprocess (`mirror-log append`) | **CLI subprocess, per-event `append`** | Inc 0 weight check: mirror-log's unconditional deps include tokio + async-honesty + mirror-kernel (sibling crate) — a lib path-dep drags all three into capbroker. Zero new deps via the CLI boundary; the process boundary is custody-friendly (§2 signal #1). `stdin` disqualified: staging/chunking flow, not verbatim (§3.2) |
 | Tailer home | capbroker repo bin / generic connector in mirror-log / shared crate | **capbroker repo bin (`capbroker-anchor`)** for now | Format knowledge is capbroker's; two consumers don't yet justify a shared abstraction. Revisit when riod's format is checked (Inc 0) |
 | Anchor granularity | full event copy / head-only checkpoints | **full copy** (+ §13.3 remote head anchor later) | Reconstruction value; `ingested_at` already gives local independent timing |
 | Both broker ledgers | capbroker only / both at once | **capbroker first**, riod after format-compat check | Spec says "both"; sequencing beats premature generality |
@@ -167,29 +181,48 @@ Exit 0 clean / 1 divergence — same discipline as the existing verifier.
 
 ## 6. Increments
 
-**Inc 0 — prerequisites (small, no new surface):**
-- Confirm mirror-log default-feature dep weight against capbroker's existing
-  deps (rusqlite/serde/sha2 overlap); confirm `AppendReceipt` + batch API
-  contract by compiling a probe.
-- Check riod ledger format (`riod/src/ledger.rs`) for compatibility with the
-  §3.2 convention — determines whether "both broker ledgers" is one tailer or
-  two, and when.
-- Decide ledger file access posture for the tailer (§7.3) and record it.
+**Inc 0 — prerequisites: DONE (2026-12-30).** Findings that shaped Inc 1:
+- **Dep weight:** mirror-log's unconditional deps include tokio +
+  async-honesty + mirror-kernel (sibling crate with its own persistence
+  layer). Lib path-dep rejected; CLI subprocess boundary confirmed (decision
+  2 fixed — §7).
+- **CLI surface:** `Stdin` is the staging/chunking flow (writes CWD-relative
+  `staging/`, transforms content) — disqualified for verbatim audit copies.
+  `Append { content, --source, --meta }` is the direct path ("no
+  staging/approval"); `Add` is ALSO staging — only `Append` appends directly.
+  Global `--db` precedes the subcommand (parent-struct arg, not `global`).
+- **Dedup:** `append()` is a plain INSERT; `is_duplicate()` exists but the
+  append path never calls it → re-ingestion duplicates rows. Resume via
+  `json_extract(content, '$.seq')` + seq-skip is the idempotency mechanism.
+- **riod format check:** riod's ledger is JSONL of `{id, timestamp, event}` —
+  NO hash chain at all (no seq/prev_hash anywhere), and retention prunes at
+  30 days. Anchoring riod gives copy + independent timing but no chain to
+  verify; gap semantics differ entirely after pruning. The riod follow-up is
+  real work, not a config flag (decision 4 sequencing confirmed).
+- **Stale-binary pitfall:** the `~/.cargo/bin/mirror-log` on PATH was built
+  March 2026 — pre-`Append` rename; it cannot do verbatim appends at all.
+  Rebuilt from workspace HEAD (`cargo install --path mirror-log --locked`).
+  Deployment note: the tailer requires a mirror-log build that has the
+  `Append` subcommand.
 
-**Inc 1 — `capbroker-anchor` tailer bin:**
-- Tail JSONL from persisted resume point (max anchored seq queried from
-  mirror-log); batch append with §3.2 convention; gap → stop + report (§3.3).
-- Unit tests: offset resume, gap detection, batch atomicity against a mock
-  mirror-log DB (tempfile), verbatim content fidelity.
+**Inc 1 — `capbroker-anchor` tailer bin: DONE.** One idempotent pass per
+invocation (cron/dinit-timer friendly; watch mode deferred — every run
+re-verifies continuity from the ledger head anyway). Resume from max anchored
+seq queried out of mirror-log (self-describing, no state file); gap alarms on
+genesis violation, head-below-horizon, and non-contiguous seqs (§3.3 — stop +
+report, never resync); honest failure on unreadable ledger/missing db (§8).
+Ingest via `CliIngest` (per-event spawn) behind the `Ingest` trait (test
+seam — clipboard.rs pattern). 18 unit tests.
 
-**Inc 2 — comparison + acceptance:**
-- `capbroker-verify --compare-mirror-log <db>` with §3.4 report classes.
-- Acceptance tests through the real rig: (a) clean run after real ops;
-  (b) fabricated consistent event appended to broker ledger → compare reports
-  unanchored-tail/hole per timing of ingestion (the test must pin down which
-  signal fires when — this is where §2's subtlety becomes executable);
-  (c) tampered external copy → hash mismatch; (d) truncated broker below
-  anchored horizon → external-ahead critical.
+**Inc 2 — comparison + acceptance: DONE.** `capbroker-verify
+--compare-mirror-log <db>` with §3.4 report classes (clean / unanchored-tail
+informational / hole / hash-mismatch / rewrite-divergence / external-ahead /
+external-corrupt; exit 1 on any divergence). Comparison runs only after the
+broker chain verifies intact. Byte-exact matching against the verbatim copy;
+duplicate identical rows clean; corrupt external rows counted per-row (a bad
+row is a finding, not a query failure). E2E acceptance test through the real
+rig: real daemon ledger → anchor → idempotent re-run → clean compare →
+in-place tamper → precise HashMismatch. 7 comparison unit tests + 1 E2E.
 
 **Deferred (each needs its own decision + provenance):**
 - riod-side ingestion (after Inc 0 format check).
@@ -198,20 +231,49 @@ Exit 0 clean / 1 divergence — same discipline as the existing verifier.
   exist in the fleet; deployment shape is a user decision).
 - Cross-system audit queries over ingested ledgers (signal #5 payoff).
 
-## 7. Open questions — user decisions before Inc 1
+## 7. Open questions — RESOLVED by user 2026-12-30
 
-1. **Tailer home:** capbroker repo bin (recommended, §4) vs generic connector
-   in mirror-log?
-2. **Ingest mechanism:** lib path-dep (recommended, pending Inc 0 weight
-   check) vs CLI subprocess boundary?
-3. **Custody posture:** tailer under the broker's uid (weak local separation,
-   zero setup) vs separate uid + ACL on the ledger file (strong signal #1,
-   deployment work)? The detection story in §2 leans on this choice — it is
-   the one that decides whether anchoring is real or decorative locally.
-4. **Both-ledger sequencing:** capbroker-only first (recommended) with riod as
-   a follow-up increment, or hold until both can land together?
-5. **Anomaly heuristics (signal #4):** in scope for Inc 2's comparison tool,
-   or deferred until there's baseline data on legitimate tail-lag distribution?
+1. **Tailer home:** capbroker repo bin (`capbroker-anchor`) — "format knowledge
+   is capbroker's." Generic connector in mirror-log rejected for now; revisit
+   only if riod's format check (Inc 0) shows a shared shape worth abstracting.
+2. **Ingest mechanism:** **CLI subprocess, per-event `append`** — FIXED by
+   Inc 0 weight check (2026-12-30). Lib path-dep rejected: mirror-log's
+   unconditional deps include tokio + async-honesty + mirror-kernel; the CLI
+   boundary adds zero deps and is custody-friendly. `stdin` disqualified
+   (staging/chunking flow — §3.2/§6 Inc 0 findings).
+3. **Custody posture:** **separate uid + ACL on the ledger file** — the strong
+   option. Signal #1 (custody separation) is real, not decorative: the tailer
+   runs under its own uid and reads the broker ledger via ACL, so a compromised
+   broker process cannot kill or rewrite the tailer. Deployment shape recorded
+   in §8; actual fleet provisioning (user creation, setfacl, dinit unit) is
+   ops work tracked separately.
+4. **Both-ledger sequencing:** capbroker first, riod as follow-up increment
+   after the Inc 0 format check.
+5. **Timing-anomaly heuristics (signal #4):** deferred until baseline tail-lag
+   data exists. Inc 2's comparison tool reports clean / unanchored-tail / hole
+   / hash-mismatch / external-ahead only — no anomaly scoring yet.
+
+*Provenance: set_at 2026-12-30, reason "user rulings on §7 open questions",
+source "user message answering all five scope questions". Decisions 1, 3, 4
+are fixed; decision 2 fixes when Inc 0's weight check lands (recorded above);
+decision 5 is a deferral with a re-entry condition.*
+
+## 8. Deployment shape (decision 3 — separate uid + ACL)
+
+- **Broker uid:** the existing dedicated non-root uid capbroker already runs
+  under (vault isolation, P0). Owns the ledger file; no change.
+- **Tailer uid:** a new dedicated uid (e.g. `capbroker-anchor`) running only
+  the tailer process. Reads the ledger via ACL — never writes it.
+- **ACL:** `setfacl -m u:<tailer-uid>:r <ledger.jsonl>` plus a default ACL on
+  the ledger's directory so a recreated/rotated ledger inherits read access
+  (a fresh file without the ACL would silently blind the tailer — gap detection
+  §3.3 catches the seq discontinuity, but inheritance removes the failure mode
+  instead of detecting it after the fact).
+- **Honest failure:** if the tailer cannot open/read the ledger (permission,
+  missing file), it reports and exits non-zero — never silently ingests zero
+  events. A blind tailer that looks alive is worse than a dead one that alarms.
+- **dinit unit:** fleet deployment via dinit service files (existing pattern);
+  provisioning steps are ops work, out of scope for the code increments.
 
 ---
 

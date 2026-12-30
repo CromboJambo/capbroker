@@ -17,7 +17,7 @@ model.
 
 ## Status
 
-**P3 (first increment) — preference projection landed.** The P0 vertical slice
+**P3 (second increment) — external anchoring landed.** The P0 vertical slice
 (one typed operation `VaultProve`, full session handshake, hash-chained ledger,
 HMAC proofs, typed client) routes every `capability.declare` through
 mirror-lab/mirror-guard — the single canonical authorization implementation
@@ -26,12 +26,16 @@ the `AppFill` clipboard handoff (`NeverDisclose`, D10), both exercising the
 review tier end-to-end. P3's first increment (D11) closes the history loop:
 every invoke records a canonical outcome against its declare's anchor, and
 subsequent declares project that history as assumptions-with-doubt —
-informational only, never verdict modulation. Mirror-log ingestion of broker
-ledgers (the second P3 thread) remains future work, as does Vaultwarden
-session holding. Design decisions D1–D11 are locked in
-[`specs/CAPBROKER_SPEC.md`](specs/CAPBROKER_SPEC.md); the fork disposition is
-inventoryed in [`specs/GUARD_INVENTORY.md`](specs/GUARD_INVENTORY.md). Changes
-to a decision require a new provenance entry — no silent overwrites.
+informational only, never verdict modulation. P3's second increment (D12)
+anchors broker ledgers into mirror-log: a custody-separated pull tailer
+(`capbroker-anchor`) copies lines verbatim, and `capbroker-verify
+--compare-mirror-log` reports divergence classes — fabrication-by-compromised-
+broker moves from "undetectable" to "detectable unless custody separation AND
+silence monitoring are defeated simultaneously." Riod-ledger ingestion and
+Vaultwarden session holding remain future work. Design decisions D1–D12 are
+locked in [`specs/CAPBROKER_SPEC.md`](specs/CAPBROKER_SPEC.md); the fork
+disposition is inventoryed in [`specs/GUARD_INVENTORY.md`](specs/GUARD_INVENTORY.md).
+Changes to a decision require a new provenance entry — no silent overwrites.
 
 ## What P0 does
 
@@ -200,13 +204,53 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
   open question §13.5: it places capbroker conventions inside the canonical
   graph, which needs its own D1 rule-2 provenance conversation.
 
+## What P3 adds (second increment, D12)
+
+External anchoring — the machinery that turns T3's fabrication residual from
+"undetectable" into a bounded detection claim. Full design, detection
+semantics, and the honest residual: [`specs/P3_ANCHORING_SCOPE.md`](specs/P3_ANCHORING_SCOPE.md).
+
+- **`capbroker-anchor` — pull tailer, own lifecycle.** One idempotent pass per
+  invocation (cron/dinit-timer friendly): reads the broker ledger read-only,
+  resumes from max anchored seq queried out of mirror-log itself (no state
+  file to lose), and appends verbatim JSONL lines through mirror-log's CLI
+  `append` path — zero new capbroker deps, and the process boundary is itself
+  custody-friendly. Deployment posture (user ruling): the tailer runs under
+  its own uid and reads the ledger via ACL, so a compromised broker cannot
+  kill or rewrite it. Gaps are security events: genesis violation, head below
+  the anchored horizon, or non-contiguous seqs → stop + alarm (exit 1), never
+  silently resync. A blind tailer that looks alive is worse than a dead one
+  that alarms — unreadable ledger or missing db fails honestly with a hint.
+- **`capbroker-verify --compare-mirror-log <db>` — divergence reporting.**
+  Extends the read-only, D2-safe verifier (no broker restart; sessions
+  survive). Byte-exact matching against the verbatim copy: clean / unanchored
+  tail (tail lag — informational, always reported) / hole / hash mismatch /
+  rewrite divergence / external ahead / corrupt external rows. Exit 1 on any
+  divergence class. Comparison runs only after the broker chain verifies
+  intact.
+- **What anchoring does and does not buy.** A live tailer faithfully copies
+  whatever bytes are in the broker ledger — including fabricated events; a
+  compromised broker that extends its own chain consistently produces a
+  matching copy. What anchoring adds, ranked: custody separation (strongest
+  local property), silence monitoring (the stoppage *is* the signal),
+  divergence diff (tampering/rewriting/truncation of either copy), and the
+  §11 cross-system audit payoff (future). Honest residual: an attacker with
+  write access to both stores who suppresses ingestion within alarm bounds
+  still fabricates undetected. Remote head anchoring (§13.3) remains the only
+  true independence for custody separation — deferred.
+
 ## What P3 deliberately does not do (yet)
 
 - No verdict modulation from machine history — that would make repetition a
   bypass of human review (D9/D11 boundary).
-- No mirror-log ingestion / external ledger anchoring yet — the second P3
-  thread; fabrication-by-compromised-broker remains undetectable until it
-  lands (T3 residual, stated honestly above).
+- No riod-ledger ingestion yet — riod's ledger has no hash chain and prunes
+  at 30 days, so anchoring it is real work with different gap semantics
+  (follow-up increment, user-sequenced after capbroker).
+- No timing-anomaly heuristics (signal #4) — deferred until baseline tail-lag
+  data exists; the comparison tool reports classes, not anomaly scores.
+- No daemonization of the tailer — oneshot passes under cron/dinit are the
+  deployment shape until fleet provisioning decides otherwise (§8 of the
+  scope doc: uid + ACL + dinit unit is ops work).
 
 ## What P2 deliberately does not do
 
@@ -218,7 +262,7 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
 
 ```sh
 cargo build --workspace
-cargo test --workspace        # 89 unit + 22 acceptance + 4 client tests
+cargo test --workspace        # 107 unit + 23 acceptance + 4 client tests
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -266,6 +310,27 @@ Verify ledger integrity without touching the broker (read-only, exit 0/1):
 capbroker-verify /path/to/ledger.jsonl [--tail N]
 ```
 
+Anchor the broker ledger into mirror-log (D12; one idempotent pass, cron/dinit
+friendly — run under the tailer's own uid with ACL read on the ledger):
+
+```sh
+# One-time: initialize the mirror-log db if it does not exist.
+mirror-log --db /path/to/mirror.db info
+
+capbroker-anchor \
+  --ledger /path/to/ledger.jsonl \
+  --mirror-log-db /path/to/mirror.db \
+  [--source capbroker-ledger] [--meta '{"broker":"capbroker"}']
+```
+
+Gaps are security events: the pass stops and alarms (exit 1) rather than
+silently resyncing. Compare the two copies afterwards (read-only, exit 0/1;
+an unanchored tail is reported as tail lag, not a divergence):
+
+```sh
+capbroker-verify /path/to/ledger.jsonl --compare-mirror-log /path/to/mirror.db
+```
+
 `db-allowlist.json` (owner-only, 0600) maps database keys to absolute SQLite
 files and per-table column subsets — only listed columns are ever selectable:
 
@@ -291,12 +356,14 @@ cargo run -p capbroker-client --example live_smoke -- \
 
 | Path | What |
 |---|---|
-| `specs/CAPBROKER_SPEC.md` | The spec. D1–D11 locked with provenance UUIDs. |
+| `specs/CAPBROKER_SPEC.md` | The spec. D1–D12 locked with provenance UUIDs. |
 | `specs/GUARD_INVENTORY.md` | Fork disposition (D1 obligation 1) + D7 mapping table. |
+| `specs/P3_ANCHORING_SCOPE.md` | D12 design: detection semantics, honest residual, Inc 0 findings |
 | `src/session.rs` | Handshake, peer binding, D6 bounds |
 | `src/gate.rs` | Canonical mirror-guard seam (D1/D7: operation facts only) |
 | `src/grants.rs` | D9 grant store: pre-grants + cycle counts (capbroker-owned) |
 | `src/projection.rs` | D11 outcome-history projection: assumptions-with-doubt, read-only |
+| `src/anchor.rs` | D12 anchoring: tailer pass, resume, gap alarms, divergence comparison |
 | `src/operation.rs` | Closed `OpId` enum + contract registry |
 | `src/capability.rs` | Per-session namespace, one-shot consumption |
 | `src/ledger.rs` | Append-only hash-chained JSONL |
@@ -305,7 +372,8 @@ cargo run -p capbroker-client --example live_smoke -- \
 | `src/adapters/db.rs` | P2 DB-query adapter: allowlist, read-only, column-filtered |
 | `src/adapters/clipboard.rs` | D10 clipboard handoff: session mechanism + bounded auto-clear |
 | `src/bin/capbroker-resolve.rs` | D9 operator tool: resolve → pre-grant → re-declare (+ `--list` triage view) |
-| `src/bin/capbroker-verify.rs` | Standalone ledger chain verifier (T7 detection, read-only) |
+| `src/bin/capbroker-verify.rs` | Standalone ledger chain verifier (T7 detection, read-only; `--compare-mirror-log` for D12) |
+| `src/bin/capbroker-anchor.rs` | D12 tailer bin: one idempotent anchoring pass per invocation |
 | `src/server.rs` | Socket server + dispatch |
 | `capbroker-client/` | Typed client (D8), mock-daemon tests, smoke example |
 
