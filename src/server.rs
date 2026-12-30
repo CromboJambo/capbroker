@@ -21,11 +21,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::adapters::db::DbAdapter;
+use crate::adapters::db::{DbAdapter, QueryRows};
 use crate::adapters::vault::VaultAdapter;
 use crate::capability::CapabilityStore;
 use crate::error::{CapbrokerError, CODE_PARSE_ERROR};
 use crate::gate::{GateDecision, GateIntegration};
+use crate::grants::GrantStore;
 use crate::ledger::{EventPayload, Ledger};
 use crate::operation::{contract_for, DisclosurePolicy, OpId};
 use crate::proof::{receipt_bytes, ProofKey};
@@ -52,6 +53,9 @@ pub struct ServerState {
     pub vault: VaultAdapter,
     /// P2 DB-query adapter (operator allowlist; `None` = fail-closed deny).
     pub db: DbAdapter,
+    /// D9 grant store — capbroker-owned authorization state (pre-grants +
+    /// cycle counts), separate from guard.db: detection ≠ authorization.
+    pub grants: GrantStore,
     pub proof_key: ProofKey,
     /// P1: canonical mirror-guard seam (D1/D7). Opened fail-closed at startup.
     pub gate: GateIntegration,
@@ -67,6 +71,7 @@ impl ServerState {
         ledger: Ledger,
         vault: VaultAdapter,
         db: DbAdapter,
+        grants: GrantStore,
         proof_key: ProofKey,
         gate: GateIntegration,
     ) -> Self {
@@ -77,6 +82,7 @@ impl ServerState {
             ledger: Mutex::new(ledger),
             vault,
             db,
+            grants,
             proof_key,
             gate,
             started: Instant::now(),
@@ -248,9 +254,13 @@ fn handle_declare(
     let session = lock(&state.sessions)?.authenticate(&p.session_token, peer)?;
 
     // P1: the mirror-guard seam decides. Pre-gate contract/schema checks,
-    // provenance anchoring, the canonical gate check, and concierge verdict
-    // translation all live in GateIntegration::declare (src/gate.rs).
-    match state.gate.declare(&p.op, chrono::Utc::now())? {
+    // D9 grant elevation / cycle bookkeeping / dedup, provenance anchoring,
+    // the canonical gate check, and concierge verdict translation all live in
+    // GateIntegration::declare (src/gate.rs).
+    match state
+        .gate
+        .declare(&p.op, chrono::Utc::now(), &state.grants)?
+    {
         GateDecision::Granted => {
             let cap = lock(&state.capabilities)?.declare(
                 &session,
@@ -277,18 +287,26 @@ fn handle_declare(
         GateDecision::PendingApproval {
             reason,
             queue_entry_id,
+            cycle_count,
         } => {
             // Queued for review, NOT executed (AGENTS.md concierge
             // enforcement). The durable record is the guard.db pending_queue
             // entry (persisted by the canonical concierge); this ledger event
             // is capbroker's cross-reference. Best-effort: a failed audit
             // write must not un-queue an operation that is already durably
-            // queued.
+            // queued. The wire reason carries the D9 cycle count — the
+            // recursion signal reviewers and agents both see.
+            let wire_reason = match &queue_entry_id {
+                Some(id) => {
+                    format!("{reason} [cycle {cycle_count}; guard.db pending_queue entry {id}]")
+                }
+                None => reason.clone(),
+            };
             let _ = lock(&state.ledger)?.append(
                 EventPayload::CapabilityPendingApproval {
                     session_id: session.id.to_string(),
                     op: p.op.clone(),
-                    reason: reason.clone(),
+                    reason: wire_reason.clone(),
                     queue_entry_id: queue_entry_id.clone(),
                 },
                 p.correlation_id,
@@ -296,10 +314,7 @@ fn handle_declare(
             Ok(json!(DeclareResult {
                 capability_id: None,
                 status: "pending_approval".into(),
-                reason: Some(match &queue_entry_id {
-                    Some(id) => format!("{reason} [guard.db pending_queue entry {id}]"),
-                    None => reason,
-                }),
+                reason: Some(wire_reason),
             }))
         }
         GateDecision::Denied { reason } => {
@@ -354,40 +369,50 @@ fn handle_invoke(
             "input schema violation: {e}"
         )));
     }
-    // P0 delivers proofs only; other disclosure policies belong to P1+ ops.
-    if contract.disclosure != DisclosurePolicy::ProofOnly {
-        return Err(CapbrokerError::Denied(format!(
-            "disclosure policy {:?} not supported in P0",
-            contract.disclosure
-        )));
+    // Disclosure gate (D9): ProofOnly delivers proofs; RedactedOutput
+    // delivers schema-filtered rows — the allowlisted column subset IS the
+    // filter, so delivery is structural, never post-hoc redaction.
+    // NeverDisclose/FullResult remain unsupported: no adapter delivers them.
+    match contract.disclosure {
+        DisclosurePolicy::ProofOnly | DisclosurePolicy::RedactedOutput => {}
+        other => {
+            return Err(CapbrokerError::Denied(format!(
+                "disclosure policy {other:?} not supported"
+            )))
+        }
     }
 
     // 4. Execute the typed adapter — no locks held (age decryption blocks).
-    let result = match &cap.op {
-        OpId::VaultProve { secret_name } => state.vault.prove_access(secret_name),
-        // P2: db_query delivery (the RedactedOutput data field) lands with
-        // the approval-resolution flow. Unreachable via wire today — declares
-        // pend at the gate, and the disclosure check above rejects
-        // non-ProofOnly before execution — but this arm keeps the match
-        // exhaustive and the failure honest if that ever changes.
-        OpId::DbQuery { .. } => Err(CapbrokerError::Denied(
-            "db_query delivery pending approval-resolution flow".into(),
-        )),
-    };
-    if let Err(e) = result {
-        // "Granted but execution failed" is an auditable distinction (§6).
-        if let Ok(mut ledger) = lock(&state.ledger) {
-            let _ = ledger.append(
-                EventPayload::OperationFailed {
-                    capability_id: cap.id.to_string(),
-                    op: cap.op.clone(),
-                    error: e.to_string(),
-                },
-                p.correlation_id,
-            );
-        }
-        return Err(e);
+    enum AdapterOutput {
+        Proof,
+        Rows(QueryRows),
     }
+    let output = match &cap.op {
+        OpId::VaultProve { secret_name } => state
+            .vault
+            .prove_access(secret_name)
+            .map(|_| AdapterOutput::Proof),
+        // D9: reachable only after operator resolution + re-declare (the
+        // grant elevates the declare; without it no capability can exist).
+        OpId::DbQuery { .. } => state.db.query(&cap.op).map(AdapterOutput::Rows),
+    };
+    let output = match output {
+        Ok(o) => o,
+        Err(e) => {
+            // "Granted but execution failed" is an auditable distinction (§6).
+            if let Ok(mut ledger) = lock(&state.ledger) {
+                let _ = ledger.append(
+                    EventPayload::OperationFailed {
+                        capability_id: cap.id.to_string(),
+                        op: cap.op.clone(),
+                        error: e.to_string(),
+                    },
+                    p.correlation_id,
+                );
+            }
+            return Err(e);
+        }
+    };
 
     // 5. Ledger the four distinct facts: executed → completed → delivered.
     //    (authorized was ledgered at declare time.) If an append fails
@@ -431,6 +456,14 @@ fn handle_invoke(
         lock(&state.capabilities)?.mark_consumed(&cap.id);
     }
 
+    let (disclosure, data) = match output {
+        AdapterOutput::Proof => ("proof_only".to_string(), None),
+        AdapterOutput::Rows(rows) => (
+            "redacted_output".to_string(),
+            Some(json!({ "columns": rows.columns, "rows": rows.rows })),
+        ),
+    };
+
     Ok(json!(InvokeResult {
         proof: ProofView {
             op: cap.op,
@@ -439,8 +472,8 @@ fn handle_invoke(
             session_id: session.id.to_string(),
             seq: delivered_seq,
         },
-        // Mirrors DisclosurePolicy::ProofOnly (the only P0 variant).
-        disclosure: "proof_only".into(),
+        disclosure,
+        data,
     }))
 }
 

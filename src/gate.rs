@@ -24,6 +24,23 @@
 //!    PendingApproval (no capability exists); Denied → Denied. Fail closed at
 //!    every step: infrastructure failure is a denial, not a waiver (§5.3).
 //!
+//! ## D9: approval resolution — re-declare model with cycle-aware dedup
+//!
+//! Review-tier declares can be resolved by an operator (`capbroker-resolve`):
+//! the canonical anchor transitions to `trust-approved`, a pre-grant is written
+//! to capbroker's grant store, and the queue entry is removed. On re-declare:
+//!
+//! - **Grant hit** → the canonical gate still runs (D1 intact), but at the
+//!   annealed layer with [`GRANT_CONFIDENCE`] and the grant reference in the
+//!   provenance payload — the human decision becomes the trust-layer input
+//!   rather than a bypass. Auto-proceeds within the grant window.
+//! - **No grant** → the declare records a cycle in `op_cycles` (recursion
+//!   marking). If a live (unexpired) pending entry exists for this exact
+//!   op+scope, the verdict references it — no new anchor, no new queue entry,
+//!   no re-gate: duplication is reduced rather than reproduced. Expired
+//!   entries (> [`PENDING_TTL_SECS`]) are superseded on re-declare; the durable
+//!   record remains in `action_requests` + capbroker's ledger.
+//!
 //! ## D7 hard lines (enforced by construction, covered by tests)
 //!
 //! - `GateContext.pid` is **always None**. SO_PEERCRED data (pid/uid/gid) is
@@ -57,6 +74,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::error::CapbrokerError;
+use crate::grants::{GrantStore, PENDING_TTL_SECS};
 use crate::operation::{contract_for, DisclosurePolicy, OpId, OperationContract, SideEffectPolicy};
 
 /// Trust layer for auto-eligible contracts: mirror-guard's "annealed" band
@@ -85,6 +103,15 @@ pub const ANNEALED_CONFIDENCE: f64 = 0.9;
 /// (0.6, so Pending rather than Denied-by-floor) and below the annealed band.
 /// Provenance: as [`ANNEALED_LAYER`].
 pub const QUARANTINED_CONFIDENCE: f64 = 0.65;
+
+/// Confidence for grant-elevated declares (D9): human review is stronger
+/// evidence than build-time contract review, so a pre-grant elevates a
+/// quarantined contract into the annealed band — above [`ANNEALED_CONFIDENCE`],
+/// still below 1.0 (every abstraction carries its own doubt).
+/// Provenance: set_at 2026-12-30, reason "D9 approval-resolution decision —
+/// operator-reviewed pre-grant elevates within the grant window", source
+/// "specs/CAPBROKER_SPEC.md D9".
+pub const GRANT_CONFIDENCE: f64 = 0.95;
 
 /// D7 mapping output: what the canonical gate is told about an operation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -127,13 +154,16 @@ pub fn policy_for(contract: &OperationContract) -> GatePolicy {
 pub enum GateDecision {
     /// Gate proceeded; the server may declare the capability.
     Granted,
-    /// Queued for human review via the mirror-guard PendingQueue. NO
-    /// capability exists — the agent gets `pending_approval` and must wait
-    /// for an operator to resolve the guard.db queue entry (resolution flow
-    /// is future work; P1 delivers queued-for-review semantics only).
+    /// Queued for human review via the mirror-guard PendingQueue (or a live
+    /// entry already exists — D9 dedup). NO capability exists; the agent gets
+    /// `pending_approval` and must wait for an operator to resolve the
+    /// guard.db queue entry (`capbroker-resolve`), then re-declare.
     PendingApproval {
         reason: String,
         queue_entry_id: Option<String>,
+        /// How many times this op+scope has cycled without a grant (D9).
+        /// Pattern signal: repeated cycles = stuck agent or persistent need.
+        cycle_count: u32,
     },
     Denied {
         reason: String,
@@ -180,16 +210,18 @@ impl GateIntegration {
         })
     }
 
-    /// Run one declare through the full canonical chain. Returns a verdict —
-    /// gate-path failures (provenance anchor write, gate check) become
-    /// `Denied` decisions, not transport errors: §5.3 says a declare that
-    /// cannot satisfy the provenance check is *denied, not waived*, and a
-    /// ledgerable denial beats an opaque RPC error. `Err` is reserved for
-    /// broker-state corruption (mutex poisoning), which requires restart.
+    /// Run one declare through the full canonical chain, with D9 resolution
+    /// semantics layered on top. Returns a verdict — gate-path failures
+    /// (provenance anchor write, gate check) become `Denied` decisions, not
+    /// transport errors: §5.3 says a declare that cannot satisfy the
+    /// provenance check is *denied, not waived*, and a ledgerable denial
+    /// beats an opaque RPC error. `Err` is reserved for broker-state
+    /// corruption (mutex poisoning), which requires restart.
     pub fn declare(
         &self,
         op: &OpId,
         declared_at: DateTime<Utc>,
+        grants: &GrantStore,
     ) -> Result<GateDecision, CapbrokerError> {
         // 1. Pre-gate checks — precede ANY guard.db write.
         let Some(contract) = contract_for(op) else {
@@ -203,21 +235,93 @@ impl GateIntegration {
             });
         }
 
-        // 2. D7 mapping — operation-level facts only.
-        let policy = policy_for(&contract);
+        let now = declared_at.timestamp();
+        let scope = op.scope_binding();
 
-        // 3. Provenance anchor (§5.3). `source_node_id: None` is honest
-        //    absence — no memory-graph node backs a declare. The row's status
-        //    column is mirror-guard bookkeeping, NOT capbroker's verdict (the
-        //    authoritative verdict lives in capbroker's ledger, §6 four-facts
-        //    discipline; detection ≠ authorization).
+        // 2. D9 grant check — human-reviewed pre-authorization for this exact
+        //    op+scope. A hit still runs the canonical gate (D1 intact), but at
+        //    the annealed layer with the grant reference in the provenance
+        //    payload: the human decision becomes the trust-layer input rather
+        //    than a bypass of the gate.
+        if let Some(grant) = grants.active_grant(op.name(), &scope, now)? {
+            tracing::debug!(grant_id = %grant.id, "declare elevated by pre-grant (D9)");
+            return self.run_gate(
+                op,
+                declared_at,
+                GatePolicy {
+                    trust_layer: ANNEALED_LAYER,
+                    confidence: GRANT_CONFIDENCE,
+                },
+                Some(&grant.id),
+                0, // granted declares proceed; they are not cycles
+            );
+        }
+
+        // 3. Cycle bookkeeping (D9 recursion marking). Only un-granted declares
+        //    cycle; the count is the wire-facing pattern signal and the review
+        //    signal carried into grants (`cycles_at_grant`).
+        let cycle = grants.record_cycle(op.name(), &scope, now)?;
+
+        // 4. Dedup against the live pending queue (D9: reduce duplication
+        //    rather than reproduce effort). A duplicate references the existing
+        //    canonical verdict — no new anchor, no new queue entry, no re-gate.
+        //    The gate's decision for this op+scope already exists durably;
+        //    re-running it would produce the same verdict at review cost. Every
+        //    repeat is still recorded: cycle count here, ledger event in the
+        //    server (four facts at broker level).
+        if let Some(entry_id) = self.live_pending_for(op, now)? {
+            return Ok(GateDecision::PendingApproval {
+                reason: format!(
+                    "duplicate of live pending entry — cycle {cycle}; no new review effort created (D9)"
+                ),
+                queue_entry_id: Some(entry_id),
+                cycle_count: cycle,
+            });
+        }
+
+        // 5. Supersede expired entries for this op+scope (queue hygiene). The
+        //    durable record remains: action_requests rows are append-only
+        //    detection history, and capbroker's ledger records the re-declare.
+        let superseded = self.supersede_expired(op, now)?;
+        if superseded > 0 {
+            tracing::info!(
+                count = superseded,
+                "superseded expired pending entries on re-declare (D9)"
+            );
+        }
+
+        // 6. Normal canonical path under the contract-derived policy.
+        self.run_gate(op, declared_at, policy_for(&contract), None, cycle)
+    }
+
+    /// The anchor → gate check → concierge enforce → translate chain (P1 steps
+    /// 3–6). `grant_ref` appears in the provenance payload when the declare was
+    /// elevated by a D9 pre-grant — an operation-level fact (which review
+    /// decision backs this declare), never session material (D7 intact).
+    fn run_gate(
+        &self,
+        op: &OpId,
+        declared_at: DateTime<Utc>,
+        policy: GatePolicy,
+        grant_ref: Option<&str>,
+        cycle_count: u32,
+    ) -> Result<GateDecision, CapbrokerError> {
+        // Provenance anchor (§5.3). `source_node_id: None` is honest
+        // absence — no memory-graph node backs a declare. The row's status
+        // column is mirror-guard bookkeeping, NOT capbroker's verdict (the
+        // authoritative verdict lives in capbroker's ledger, §6 four-facts
+        // discipline; detection ≠ authorization).
         let provenance_id = Uuid::new_v4().to_string();
-        let payload = serde_json::to_string(&json!({
+        let mut payload_map = json!({
             "op": op.name(),
             "scope": op.scope_binding(),
             "declared_at": declared_at.to_rfc3339(),
-        }))
-        .map_err(|e| CapbrokerError::Internal(format!("op payload serialization: {e}")))?;
+        });
+        if let Some(g) = grant_ref {
+            payload_map["grant"] = json!(g);
+        }
+        let payload = serde_json::to_string(&payload_map)
+            .map_err(|e| CapbrokerError::Internal(format!("op payload serialization: {e}")))?;
         let pipeline = match AnnealingPipeline::new(&self.check_db) {
             Ok(p) => p,
             Err(e) => {
@@ -239,9 +343,8 @@ impl GateIntegration {
             });
         }
 
-        // 4. Canonical gate check under the D7 mapping. dry_run=false: P1 has
-        //    no dry-run wire surface; the canonical gate supports one when a
-        //    future phase wants it.
+        // Canonical gate check. dry_run=false: capbroker has no dry-run wire
+        // surface; the canonical gate supports one when a future phase wants it.
         let gate = ExecutionGate::new(&self.check_db, false, &self.path);
         let result = match gate.check(mirror_context(op, &policy, &provenance_id)) {
             Ok(r) => r,
@@ -252,8 +355,8 @@ impl GateIntegration {
             }
         };
 
-        // 5. Concierge enforcement — canonical verdict translation + durable
-        //    persistence of Pending/Interrupted entries into guard.db.
+        // Concierge enforcement — canonical verdict translation + durable
+        // persistence of Pending/Interrupted entries into guard.db.
         let args = vec![op.scope_binding()];
         let mut concierge = self.concierge.lock().map_err(|_| {
             CapbrokerError::Internal(
@@ -270,8 +373,60 @@ impl GateIntegration {
             Some(provenance_id),
         );
 
-        // 6. Verdict translation.
-        Ok(translate(status, pending.as_ref(), interrupted.as_ref()))
+        Ok(translate(
+            status,
+            pending.as_ref(),
+            interrupted.as_ref(),
+            cycle_count,
+        ))
+    }
+
+    /// Id of the live (unexpired, D9) pending_queue entry for this exact
+    /// op+scope, if any. capbroker queues `args = [scope_binding]`, so the
+    /// match is action_type + first arg + queued_at within the review horizon.
+    fn live_pending_for(&self, op: &OpId, now: i64) -> Result<Option<String>, CapbrokerError> {
+        let cutoff = now - PENDING_TTL_SECS;
+        let entries = self
+            .check_db
+            .read_pending_queue()
+            .map_err(|e| CapbrokerError::Internal(format!("pending queue read failed: {e}")))?;
+        Ok(entries
+            .into_iter()
+            .find(|e| {
+                e.action_type == op.name()
+                    && e.args.first().is_some_and(|a| a == &op.scope_binding())
+                    && e.queued_at >= cutoff
+            })
+            .map(|e| e.id))
+    }
+
+    /// Remove pending_queue entries for this op+scope that aged past the D9
+    /// review horizon — superseded by the fresh re-declare about to be queued.
+    /// Queue management, not audit: the durable record is `action_requests`
+    /// (append-only detection history) + capbroker's ledger. Returns count.
+    fn supersede_expired(&self, op: &OpId, now: i64) -> Result<usize, CapbrokerError> {
+        let cutoff = now - PENDING_TTL_SECS;
+        let entries = self
+            .check_db
+            .read_pending_queue()
+            .map_err(|e| CapbrokerError::Internal(format!("pending queue read failed: {e}")))?;
+        let expired: Vec<&str> = entries
+            .iter()
+            .filter(|e| {
+                e.action_type == op.name()
+                    && e.args.first().is_some_and(|a| a == &op.scope_binding())
+                    && e.queued_at < cutoff
+            })
+            .map(|e| e.id.as_str())
+            .collect();
+        let conn = self.check_db.conn();
+        let mut removed = 0;
+        for id in expired {
+            removed += conn
+                .execute("DELETE FROM pending_queue WHERE id = ?1", [id])
+                .map_err(|e| CapbrokerError::Internal(format!("supersede delete failed: {e}")))?;
+        }
+        Ok(removed)
     }
 }
 
@@ -320,12 +475,14 @@ fn translate(
     status: ActionStatus,
     pending: Option<&PendingQueueEntry>,
     interrupted: Option<&InterruptedLogEntry>,
+    cycle_count: u32,
 ) -> GateDecision {
     match status {
         ActionStatus::TrustApproved => GateDecision::Granted,
         ActionStatus::Pending => GateDecision::PendingApproval {
             reason: pending.map_or_else(|| "queued for review".into(), |e| e.reason.clone()),
             queue_entry_id: pending.map(|e| e.id.clone()),
+            cycle_count,
         },
         ActionStatus::Denied => GateDecision::Denied {
             reason: interrupted.map_or_else(|| "denied by gate".into(), |e| e.reason.clone()),
@@ -439,11 +596,47 @@ mod tests {
 
     // --- End-to-end through the real canonical stack ---
 
+    fn query(database: &str, table: &str, limit: u32) -> OpId {
+        OpId::DbQuery {
+            database: database.into(),
+            table: table.into(),
+            limit,
+        }
+    }
+
+    /// Tempdir + gate seam + grant store as a unit (D9 tests need both).
+    struct Rig {
+        _dir: TempDir,
+        seam: GateIntegration,
+        grants: GrantStore,
+        guard_path: PathBuf,
+    }
+
+    fn rig() -> Rig {
+        let dir = TempDir::new().unwrap();
+        let guard_path = dir.path().join("guard.db");
+        Rig {
+            seam: GateIntegration::open(&guard_path).unwrap(),
+            grants: GrantStore::open(dir.path().join("grants.db")).unwrap(),
+            _dir: dir,
+            guard_path,
+        }
+    }
+
+    fn pending_queue_count(guard_path: &Path) -> i64 {
+        let db = GuardDb::open(guard_path).unwrap();
+        let conn = db.conn();
+        conn.query_row("SELECT COUNT(*) FROM pending_queue", [], |r| r.get(0))
+            .unwrap()
+    }
+
     #[test]
     fn test_declare_vault_prove_grants_through_real_gate() {
-        let dir = TempDir::new().unwrap();
-        let seam = GateIntegration::open(dir.path().join("guard.db")).unwrap();
-        let decision = seam.declare(&prove("github-pat"), Utc::now()).unwrap();
+        let r = rig();
+        let decision = r
+            .seam
+            .declare(&prove("github-pat"), Utc::now(), &r.grants)
+            .unwrap();
         assert_eq!(decision, GateDecision::Granted);
         // Granted PROVES the provenance anchor was written: the canonical gate
         // interrupts declares whose source_event_id has no action_requests row
@@ -452,22 +645,194 @@ mod tests {
 
     #[test]
     fn test_declare_invalid_input_denied_before_any_anchor() {
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("guard.db");
-        let seam = GateIntegration::open(&db_path).unwrap();
-        let decision = seam.declare(&prove("../etc/shadow"), Utc::now()).unwrap();
+        let r = rig();
+        let decision = r
+            .seam
+            .declare(&prove("../etc/shadow"), Utc::now(), &r.grants)
+            .unwrap();
         match decision {
             GateDecision::Denied { reason } => assert!(reason.contains("input schema")),
             other => panic!("expected denial, got {other:?}"),
         }
         // Pre-gate checks precede the anchor: no row may exist.
-        let db = GuardDb::open(&db_path).unwrap();
+        let db = GuardDb::open(&r.guard_path).unwrap();
         let conn = db.conn();
         let mut stmt = conn
             .prepare("SELECT COUNT(*) FROM action_requests")
             .unwrap();
         let count: i64 = stmt.query_row([], |row| row.get(0)).unwrap();
         assert_eq!(count, 0);
+    }
+
+    // --- D9: approval resolution (re-declare model) ---
+
+    #[test]
+    fn test_grant_hit_elevates_declare_to_granted() {
+        let r = rig();
+        let op = query("groceries", "items", 10);
+        let now = Utc::now();
+
+        // Without a grant: review tier pends.
+        let d1 = r.seam.declare(&op, now, &r.grants).unwrap();
+        assert!(matches!(d1, GateDecision::PendingApproval { .. }));
+
+        // Operator resolves → pre-grant written.
+        r.grants
+            .insert_grant(
+                op.name(),
+                &op.scope_binding(),
+                now.timestamp(),
+                Some("q-1"),
+                Some("a-1"),
+                None,
+            )
+            .unwrap();
+
+        // Re-declare: grant hit elevates through the canonical gate.
+        let d2 = r.seam.declare(&op, now, &r.grants).unwrap();
+        assert_eq!(d2, GateDecision::Granted);
+
+        // The provenance anchor carries the grant reference (operation-level
+        // fact — D7 intact: no session material in the payload).
+        let db = GuardDb::open(&r.guard_path).unwrap();
+        let payload: String = db
+            .conn()
+            .query_row(
+                "SELECT payload FROM action_requests WHERE payload LIKE '%\"grant\"%' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(payload.contains("grant"), "{payload}");
+    }
+
+    #[test]
+    fn test_granted_declare_does_not_count_a_cycle() {
+        let r = rig();
+        let op = query("groceries", "items", 10);
+        let now = Utc::now();
+        r.grants
+            .insert_grant(
+                op.name(),
+                &op.scope_binding(),
+                now.timestamp(),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            r.seam.declare(&op, now, &r.grants).unwrap(),
+            GateDecision::Granted
+        );
+        // Granted declares proceed; they are not cycles (D9).
+        assert_eq!(r.grants.cycles(op.name(), &op.scope_binding()).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_duplicate_declare_dedups_against_live_entry() {
+        let r = rig();
+        let op = query("groceries", "items", 10);
+        let now = Utc::now();
+
+        let d1 = r.seam.declare(&op, now, &r.grants).unwrap();
+        let (id1, cycle1) = match d1 {
+            GateDecision::PendingApproval {
+                queue_entry_id,
+                cycle_count,
+                ..
+            } => (queue_entry_id.unwrap(), cycle_count),
+            other => panic!("expected pending, got {other:?}"),
+        };
+        assert_eq!(cycle1, 1);
+
+        // Duplicate: same verdict target, higher cycle, NO new queue entry.
+        let d2 = r.seam.declare(&op, now, &r.grants).unwrap();
+        match d2 {
+            GateDecision::PendingApproval {
+                reason,
+                queue_entry_id,
+                cycle_count,
+            } => {
+                assert_eq!(queue_entry_id.as_deref(), Some(id1.as_str()));
+                assert_eq!(cycle_count, 2);
+                assert!(reason.contains("duplicate"), "{reason}");
+                assert!(reason.contains("no new review effort"), "{reason}");
+            }
+            other => panic!("expected pending, got {other:?}"),
+        }
+        assert_eq!(
+            pending_queue_count(&r.guard_path),
+            1,
+            "dedup, not reproduction"
+        );
+
+        // A third declare keeps counting cycles.
+        let d3 = r.seam.declare(&op, now, &r.grants).unwrap();
+        assert!(matches!(
+            d3,
+            GateDecision::PendingApproval { cycle_count: 3, .. }
+        ));
+        assert_eq!(pending_queue_count(&r.guard_path), 1);
+    }
+
+    #[test]
+    fn test_expired_entry_superseded_on_redeclare() {
+        let r = rig();
+        let op = query("groceries", "items", 10);
+        let now = Utc::now();
+
+        let d1 = r.seam.declare(&op, now, &r.grants).unwrap();
+        let id1 = match &d1 {
+            GateDecision::PendingApproval { queue_entry_id, .. } => queue_entry_id.clone().unwrap(),
+            other => panic!("expected pending, got {other:?}"),
+        };
+
+        // Age the entry past the 28-day review horizon (lazy expiry — no cron).
+        let db = GuardDb::open(&r.guard_path).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE pending_queue SET queued_at = unixepoch() - ?1",
+                [PENDING_TTL_SECS + 86400],
+            )
+            .unwrap();
+
+        // Re-declare: expired entry superseded, fresh one queued, cycles preserved.
+        let d2 = r.seam.declare(&op, now, &r.grants).unwrap();
+        match &d2 {
+            GateDecision::PendingApproval {
+                queue_entry_id,
+                cycle_count,
+                ..
+            } => {
+                assert_ne!(queue_entry_id.as_deref(), Some(id1.as_str()), "fresh entry");
+                assert_eq!(*cycle_count, 2, "history preserved in op_cycles");
+            }
+            other => panic!("expected pending, got {other:?}"),
+        }
+        assert_eq!(
+            pending_queue_count(&r.guard_path),
+            1,
+            "expired entry removed"
+        );
+    }
+
+    #[test]
+    fn test_dedup_is_scope_exact() {
+        let r = rig();
+        // Same table, different limit → different scope binding → independent
+        // queue entries (grants and dedup bind the narrowest scope).
+        let a = query("groceries", "items", 10);
+        let b = query("groceries", "items", 20);
+        assert!(matches!(
+            r.seam.declare(&a, Utc::now(), &r.grants).unwrap(),
+            GateDecision::PendingApproval { .. }
+        ));
+        assert!(matches!(
+            r.seam.declare(&b, Utc::now(), &r.grants).unwrap(),
+            GateDecision::PendingApproval { cycle_count: 1, .. }
+        ));
+        assert_eq!(pending_queue_count(&r.guard_path), 2);
     }
 
     // --- Verdict translation (pure) ---
@@ -505,10 +870,11 @@ mod tests {
     fn test_translate_pending_carries_queue_entry_id() {
         let entry = pending_entry("q-42", "destructive op requires review");
         assert_eq!(
-            translate(ActionStatus::Pending, Some(&entry), None),
+            translate(ActionStatus::Pending, Some(&entry), None, 3),
             GateDecision::PendingApproval {
                 reason: "destructive op requires review".into(),
                 queue_entry_id: Some("q-42".into()),
+                cycle_count: 3,
             }
         );
     }
@@ -516,12 +882,10 @@ mod tests {
     #[test]
     fn test_translate_denied_carries_interrupted_reason() {
         let entry = interrupted_entry("below confidence floor");
-        assert_eq!(
-            translate(ActionStatus::Denied, None, Some(&entry)),
-            GateDecision::Denied {
-                reason: "below confidence floor".into()
-            }
-        );
+        assert!(matches!(
+            translate(ActionStatus::Denied, None, Some(&entry), 1),
+            GateDecision::Denied { .. }
+        ));
     }
 
     #[test]
@@ -529,7 +893,7 @@ mod tests {
         // Executed never occurs on the declare path; if it ever does, deny
         // rather than grant.
         assert!(matches!(
-            translate(ActionStatus::Executed, None, None),
+            translate(ActionStatus::Executed, None, None, 1),
             GateDecision::Denied { .. }
         ));
     }

@@ -69,6 +69,7 @@ entries — no silent overwrites.
 | D6 | Session expiry bounds | 15 min ≤ expiry ≤ 24 h; concrete default chosen at P0 within bounds | `d68a86e6-ce82-4cba-9f41-4ccb68a5a0c5` |
 | D7 | Authn/authz mapping separation | No shared mapping between session authentication and gate context; GateContext carries operation-level policy facts only, never session/auth material | `466dea14-5423-4b6c-a4c9-7b34fa59af5c` |
 | D8 | Typed client timing | `capbroker-client` (typed Rust client, riod-client pattern) ships in P0 | `66391132-d73f-4ad2-aa90-3b5ed6023a01` |
+| D9 | Approval resolution for review-tier ops | Re-declare model; 28-day pending horizon; cycle-aware dedup over effort reproduction | `05637f5b-eadb-49a3-a24a-f101464bb207` |
 
 ### D1 — Canonical guard: mirror-lab/mirror-guard, with a recorded fork obligation
 
@@ -133,6 +134,46 @@ guard library (§3 D1) and nothing else from mirror-lab.
 ### D4/D5 — Ledger integrity and proof format
 
 See §6 and §7.
+
+### D9 — Approval resolution: re-declare model with cycle-aware dedup
+
+**Selection (fixed 2026-12-30, user decision):** review-tier declares resolve
+through the **re-declare model**, pending entries expire after **28 days**, and
+repeated requests **mark recursion and count cycles rather than reproduce
+effort**.
+
+**Mechanism:**
+
+1. **Resolution** (`capbroker-resolve`, operator-run): transitions the canonical
+   `action_requests` anchor to `trust-approved` (mirror-guard's state machine,
+   joined on `source_event_id` — the provenance UUID, not the row id), writes a
+   **pre-grant** to capbroker-owned `grants.db`, and removes the queue entry
+   (queue management; the durable record is the anchor + capbroker's ledger).
+2. **Re-declare**: the declare path consults the grant store first. A hit runs
+   the canonical gate at the annealed layer with the grant reference in the
+   provenance payload — D1 intact (the gate always runs; the human decision
+   becomes its trust-layer input, not a bypass), D7 intact (operation-level
+   facts only). Auto-proceeds within `GRANT_WINDOW_SECS` (28 days from grant).
+3. **Expiry**: pending entries older than `PENDING_TTL_SECS` (28 days) are
+   dead — lazily enforced at declare/resolve time, no cron. Resolve refuses
+   them; a re-declare supersedes (removes) them and starts a fresh cycle.
+4. **Recursion marking**: every un-granted declare increments an
+   `(op_name, scope_binding) → cycle_count` record. A duplicate against a live
+   pending entry references the existing queue entry — no new anchor, no new
+   review work. The cycle count rides the wire reason and the grant
+   (`cycles_at_grant`) as the review signal: repeated cycles without resolution
+   are either a stuck agent or a persistent need, and reviewers see the count,
+   not N copies of the same request.
+
+**Boundary rationale:** pre-grants live in capbroker-owned `grants.db`, never
+in mirror-guard's guard.db — detection ≠ authorization taken literally (two
+stores), and D1 rule 2 forbids extending the canonical guard with
+capbroker-required features without provenance. The separate file keeps the
+boundary structural instead of contractual.
+
+**Delivery:** `RedactedOutput` invoke responses carry `{columns, rows}` over
+the allowlisted column subset — schema filtering is structural (explicit column
+list), never post-hoc redaction. The proof still rides along (four facts, D5).
 
 ## 4. Session model
 
@@ -471,13 +512,10 @@ typed-client timing (D8). Remaining:
    enforced in src/gate.rs via `policy_for` / `mirror_context`.)*
 3. Remote ledger anchoring: out of scope for v1; revisit if T3 residual risk is
    deemed unacceptable.
-4. Approval-resolution semantics for review-tier ops (surfaced by P2): queued
-   pending entries need a resolution path — operator CLI? TTL on queue entries?
-   Does resolution issue a capability bound to the declaring session, or does
-   the agent re-declare after approval? The concierge `PendingQueue` is durable
-   and session-agnostic; capbroker sessions are ephemeral (D2), so "approve
-   then invoke" spans two lifetimes. Design work before any db_query delivery
-   ships — until then, declares pend and no capability can exist.
+4. ~~Approval-resolution semantics for review-tier ops (surfaced by P2)~~
+   *(Resolved 2026-12-30 by **D9**: re-declare model, 28-day pending horizon,
+   cycle-aware dedup — see §3 D9. Implemented at `41b25cb`+; delivery of
+   `RedactedOutput` rows ships with the resolution flow.)*
 
 ---
 

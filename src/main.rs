@@ -18,6 +18,7 @@ use capbroker::adapters::vault::VaultAdapter;
 use capbroker::capability::CapabilityStore;
 use capbroker::error::CapbrokerError;
 use capbroker::gate::GateIntegration;
+use capbroker::grants::GrantStore;
 use capbroker::ledger::Ledger;
 use capbroker::proof::ProofKey;
 use capbroker::server::{run, Config, ServerState};
@@ -70,6 +71,13 @@ struct Args {
     #[arg(long)]
     db_allowlist: Option<PathBuf>,
 
+    /// D9 grant store — capbroker-owned authorization state (pre-grants +
+    /// cycle counts), kept separate from guard.db: detection ≠ authorization.
+    /// Created 0600 if absent; the broker refuses to start if it cannot be
+    /// opened (§5.3 discipline). Default: next to the ledger.
+    #[arg(long)]
+    grants_db: Option<PathBuf>,
+
     /// Daemon-wide default session TTL in seconds (D6 bounds: 900..=86400).
     #[arg(long, default_value_t = DEFAULT_SESSION_TTL_SECS)]
     session_ttl_secs: u64,
@@ -111,6 +119,12 @@ fn real_main() -> Result<(), CapbrokerError> {
             .map(|p| p.join("guard.db"))
             .unwrap_or_else(|| PathBuf::from("guard.db"))
     });
+    let grants_db_path = args.grants_db.unwrap_or_else(|| {
+        ledger_path
+            .parent()
+            .map(|p| p.join("grants.db"))
+            .unwrap_or_else(|| PathBuf::from("grants.db"))
+    });
 
     // 1. Agents registry — out-of-band Ed25519 public keys (§4.1.1).
     let registry = load_agents(&args.agents_file)?;
@@ -150,6 +164,13 @@ fn real_main() -> Result<(), CapbrokerError> {
     let gate = GateIntegration::open(&guard_db_path)?;
     tracing::info!(path = %guard_db_path.display(), "guard database ready");
 
+    // 3c. Grant store (D9) — capbroker-owned authorization state, separate
+    //     from guard.db (detection ≠ authorization). Fail closed like the
+    //     gate: a broker that cannot reach its grant infrastructure refuses
+    //     to start rather than serving fail-closed-by-accident (§5.3).
+    let grants = GrantStore::open(&grants_db_path)?;
+    tracing::info!(path = %grants_db_path.display(), "grant store ready");
+
     // 4. Capability rehydration from ledger events (§6). Sessions are NOT
     //    restored (D2): broker restart invalidates all outstanding sessions.
     let mut capabilities = CapabilityStore::default();
@@ -174,6 +195,7 @@ fn real_main() -> Result<(), CapbrokerError> {
         ledger,
         vault,
         db,
+        grants,
         proof_key,
         gate,
     ));

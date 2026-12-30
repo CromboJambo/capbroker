@@ -95,10 +95,13 @@ they are registered so the eventual trigger is explicit, not accidental.
 2. **`fingerprint_types.rs`** (ApprovalLease, ApprovalScope,
    InvocationFingerprint, InMemoryApprovalStore) — binds a human approval to an
    *exact* invocation, preventing approval smuggling (approve op X with args
-   A, replay with args B). Trigger: the PendingApproval resolution flow (when
-   someone drains the guard.db pending queue and issues capabilities). One-shot
-   consumption + scope binding cover replay at the capability layer (T5), but
-   not approval-layer smuggling.
+   A, replay with args B). **Trigger fired at D9 (P2), resolved in capbroker's
+   own idiom:** pre-grants bind `(op_name, scope_binding)` exactly — a grant
+   for scope A does not elevate a re-declare with scope B (that pends again,
+   new cycle) — and one-shot consumption + capability scoping cover replay at
+   the invocation layer (T5). The lease/fingerprint machinery remains unported;
+   residual risk is approval-layer smuggling *within* one exact scope, which
+   D9's grant window bounds to 28 days per `(op, scope)` pair.
 3. **`domain_allowlist.rs`** (DomainAllowlist, DomainTrustLevel) — egress
    domain restriction. Trigger: P2 Vaultwarden session holding / any
    network-touching adapter. Until then capbroker adapters are
@@ -109,7 +112,7 @@ they are registered so the eventual trigger is explicit, not accidental.
 | Contract class | trust_layer | confidence | Expected verdict |
 |---|---|---|---|
 | ReadOnly + NeverDisclose/ProofOnly | 4 (annealed) | 0.9 | Proceed → Granted |
-| ReadOnly + RedactedOutput | 2 (quarantined) | 0.65 | Pending → PendingApproval (conservative until P3 annealing history exists) |
+| ReadOnly + RedactedOutput | 2 (quarantined) | 0.65 | Pending → PendingApproval (conservative until P3 annealing history exists; resolution via D9 re-declare) |
 | Idempotent (any disclosure) | 2 (quarantined) | 0.65 | Pending → PendingApproval |
 | Destructive (any disclosure) | 2 (quarantined) | 0.65 | Pending → PendingApproval (§5.2: requires PendingApproval via concierge) |
 | Any + FullResult | 2 (quarantined) | 0.65 | Pending → PendingApproval (the "gate justification" §5.2 demands) |
@@ -154,9 +157,18 @@ Hard lines (enforced by construction, covered by tests):
   `p2_db_query_declare_pends_end_to_end` drives a declare through the real
   daemon and asserts the durable concierge records in guard.db
   (`pending_queue` entry + `action_requests` provenance anchor). The annealed
-  Granted path remains tested end-to-end against a real GuardDb. Delivery of
-  query results (the `RedactedOutput` data field) waits on open question §13.4
-  — approval-resolution semantics — so no db_query capability can exist yet.
+  Granted path remains tested end-to-end against a real GuardDb.
+- **Resolution path exercised end-to-end (D9, P2).** Open question §13.4 is
+  resolved: re-declare model with 28-day pending horizon and cycle-aware
+  dedup. `capbroker-resolve` transitions the canonical anchor (joined on
+  `source_event_id` — *not* the row id; `request_action` generates its own id)
+  and writes a pre-grant to capbroker-owned `grants.db`; the agent re-declares
+  and the grant elevates through the canonical gate at GRANT_CONFIDENCE (0.95,
+  annealed band). `p2_approval_loop_redeclare_and_delivery_end_to_end` drives
+  the full loop — declare → pend → dedup (cycle 2, same queue entry) → resolve
+  (real binary) → re-declare → invoke → `{columns, rows}` delivery with a
+  non-allowlisted column's value asserted absent. Pre-grants never touch
+  guard.db: detection ≠ authorization taken literally (two stores).
 - **Two SQLite connections to one guard.db file.** Gate/pipeline reads and
   concierge writes use separate handles (GateConcierge::with_db consumes its
   own). busy_timeout(5s) on both keeps concurrent declares queueing briefly

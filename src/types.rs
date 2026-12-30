@@ -147,8 +147,14 @@ pub struct InvokeParams {
 #[derive(Debug, Serialize)]
 pub struct InvokeResult {
     pub proof: ProofView,
-    /// Disclosure policy applied (spec §5.2). P0 delivers `proof_only`.
+    /// Disclosure policy applied (spec §5.2): `proof_only` or `redacted_output`
+    /// (D9 delivery).
     pub disclosure: String,
+    /// Schema-filtered payload for RedactedOutput contracts (D9):
+    /// `{columns, rows}` over the allowlisted column subset. Absent for
+    /// ProofOnly — the proof IS the delivery.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub data: Option<serde_json::Value>,
 }
 
 /// The proof object delivered to the agent (spec §7). Contains no secret-

@@ -92,6 +92,7 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
 
 - No approval-resolution flow yet — queued entries wait in guard.db for an
   operator; issuing capabilities from resolved approvals is future work.
+  *(Superseded by D9 at P2 — see below.)*
 - No annealing/retrieval-derived confidence yet (P3): the trust-layer /
   confidence constants are provisional baselines with provenance comments.
 - No multi-field op scopes, no `AppFill`/browser adapters — those arrive with
@@ -123,15 +124,31 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
   guard.db (`pending_queue` + `action_requests` anchor) and the ledger
   cross-reference. This is the first non-auto-eligible op exercised through
   the real daemon.
+- **Approval resolution (D9, re-declare model).** The human half of the loop
+  is `capbroker-resolve`: it transitions the canonical `action_requests`
+  anchor to `trust-approved` (joined on `source_event_id`, not the row id),
+  writes a pre-grant to capbroker-owned `grants.db`, and drains the queue
+  entry. The agent then **re-declares**: the declare path consults the grant
+  store first, and a hit elevates through the canonical gate at the annealed
+  layer with the grant reference in the provenance payload — D1 intact (the
+  gate always runs; the human decision is its trust-layer input, not a
+  bypass). Pending entries expire after **28 days** (lazy, no cron); resolve
+  refuses expired entries and a re-declare supersedes them. Repeated declares
+  against a live pending entry are **deduped** — same queue entry, incremented
+  cycle count on the wire (`[cycle N; ...]`) — recursion is marked and counted
+  rather than reproduced as review effort. Grants carry `cycles_at_grant` as
+  the reviewer signal. Pre-grants live in capbroker's own store, never in
+  mirror-guard's guard.db: detection ≠ authorization taken literally.
+- **Delivery.** Resolved `db_query` invokes return `RedactedOutput`:
+  `{columns, rows}` over the allowlisted column subset — schema filtering is
+  structural (explicit column list), never post-hoc redaction. The proof still
+  rides along (four facts, D5). Acceptance test
+  `p2_approval_loop_redeclare_and_delivery_end_to_end` drives the full loop:
+  declare → pend → dedup → resolve (real binary) → re-declare → invoke →
+  filtered rows, with a non-allowlisted column's value asserted absent.
 
 ## What P2 deliberately does not do
 
-- **No delivery of query results yet.** The `RedactedOutput` data field lands
-  with the approval-resolution flow (spec §13 open question 4): how a queued
-  entry gets resolved, and whether resolution issues a session-bound
-  capability or requires re-declare, spans capbroker's ephemeral sessions (D2)
-  and the concierge's durable queue. Until then, declares pend and no
-  db_query capability can exist — the invoke path denies honestly.
 - No password-manager fill (`NeverDisclose`) or Vaultwarden session holding —
   the other two P2 adapters from the spec's phase plan.
 
@@ -139,7 +156,7 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
 
 ```sh
 cargo build --workspace
-cargo test --workspace        # 61 unit + 16 acceptance + 4 client tests
+cargo test --workspace        # 71 unit + 19 acceptance + 4 client tests
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -155,10 +172,24 @@ capbroker \
   --identity-file ~/.config/secrets-bridge/keypairs/session-X.priv \
   --agents-file /path/to/agents.json \
   --db-allowlist /path/to/db-allowlist.json   # optional; P2 db_query
+# --grants-db defaults to next to the ledger (D9 pre-grant store)
 ```
 
 `agents.json` maps agent ids to Ed25519 public keys (hex), registered
 out-of-band: `{"agents": {"my-agent": "<64-hex>"}}`.
+
+Resolving a pending review-tier declare (operator side, D9):
+
+```sh
+capbroker-resolve \
+  --guard-db /path/to/guard.db \
+  --grants-db /path/to/grants.db \
+  <queue-entry-id>            # from the agent's pending_approval reason
+```
+
+It refuses expired entries (>28 days) and entries without a canonical
+provenance anchor; on success it prints the grant id, scope, expiry, and
+cycle count. The agent re-declares to proceed — no session binding involved.
 
 `db-allowlist.json` (owner-only, 0600) maps database keys to absolute SQLite
 files and per-table column subsets — only listed columns are ever selectable:
@@ -185,16 +216,18 @@ cargo run -p capbroker-client --example live_smoke -- \
 
 | Path | What |
 |---|---|
-| `specs/CAPBROKER_SPEC.md` | The spec. D1–D8 locked with provenance UUIDs. |
+| `specs/CAPBROKER_SPEC.md` | The spec. D1–D9 locked with provenance UUIDs. |
 | `specs/GUARD_INVENTORY.md` | Fork disposition (D1 obligation 1) + D7 mapping table. |
 | `src/session.rs` | Handshake, peer binding, D6 bounds |
 | `src/gate.rs` | Canonical mirror-guard seam (D1/D7: operation facts only) |
+| `src/grants.rs` | D9 grant store: pre-grants + cycle counts (capbroker-owned) |
 | `src/operation.rs` | Closed `OpId` enum + contract registry |
 | `src/capability.rs` | Per-session namespace, one-shot consumption |
 | `src/ledger.rs` | Append-only hash-chained JSONL |
 | `src/proof.rs` | HMAC receipt digests (D5) |
 | `src/adapters/vault.rs` | secrets-bridge layout, in-memory decrypt |
 | `src/adapters/db.rs` | P2 DB-query adapter: allowlist, read-only, column-filtered |
+| `src/bin/capbroker-resolve.rs` | D9 operator tool: resolve → pre-grant → re-declare |
 | `src/server.rs` | Socket server + dispatch |
 | `capbroker-client/` | Typed client (D8), mock-daemon tests, smoke example |
 

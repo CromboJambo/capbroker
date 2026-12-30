@@ -99,8 +99,12 @@ pub struct DeclareInfo {
 #[derive(Debug, Clone, Deserialize)]
 pub struct InvokeInfo {
     pub proof: ProofInfo,
-    /// Disclosure policy applied (P0: `proof_only`).
+    /// Disclosure policy applied (`proof_only` or `redacted_output`, D9).
     pub disclosure: String,
+    /// RedactedOutput delivery (D9): `{columns, rows}` over the allowlisted
+    /// column subset. Absent for proof-only invokes.
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

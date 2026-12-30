@@ -118,10 +118,20 @@ impl TestRig {
         )
         .unwrap();
 
-        // Optional DB allowlist (P2 permission tests). The referenced SQLite
-        // file need not exist at startup — the adapter only opens it at query
-        // time, and load() validates structure/permissions, not existence.
+        // Optional DB allowlist + fixture database (P2/D9 tests). The fixture
+        // carries a non-allowlisted `note` column whose value ('full-fat')
+        // must NEVER appear in delivered data — schema filtering is
+        // structural (explicit column list), not post-hoc redaction.
         let db_allowlist_path = config.db_allowlist_mode.map(|mode| {
+            let db_path = root.join("groceries.sqlite");
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (name TEXT, quantity INTEGER, note TEXT);
+                 INSERT INTO items VALUES ('milk', 2, 'full-fat');
+                 INSERT INTO items VALUES ('bread', 1, NULL);",
+            )
+            .unwrap();
+            drop(conn);
             let p = root.join("db-allowlist.json");
             std::fs::write(
                 &p,
@@ -856,6 +866,220 @@ fn p2_world_readable_db_allowlist_refuses_start() {
         stderr.contains("group/world accessible") && stderr.contains("allowlist"),
         "unexpected refusal output:\n{stderr}"
     );
+}
+
+// ---- P2/D9: approval resolution end-to-end (re-declare model) ----
+
+/// Path to the capbroker-resolve operator binary. Cargo's CARGO_BIN_EXE_
+/// env vars don't cover hyphenated bin names portably; both bins land in
+/// the same target dir, so derive it from the daemon binary's location.
+fn resolve_bin() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_BIN_EXE_capbroker")).with_file_name("capbroker-resolve")
+}
+
+/// Extract the pending_queue entry id from a wire reason:
+/// "... [cycle N; guard.db pending_queue entry <id>]".
+fn queue_id_from_reason(reason: &str) -> String {
+    let marker = "guard.db pending_queue entry ";
+    let start = reason
+        .find(marker)
+        .unwrap_or_else(|| panic!("reason carries no queue id: {reason}"))
+        + marker.len();
+    let rest = &reason[start..];
+    let end = rest.find(']').unwrap_or(rest.len());
+    rest[..end].trim().to_string()
+}
+
+fn db_query_op() -> capbroker_client::OpId {
+    capbroker_client::OpId::DbQuery {
+        database: "groceries".into(),
+        table: "items".into(),
+        limit: 10,
+    }
+}
+
+#[test]
+fn p2_approval_loop_redeclare_and_delivery_end_to_end() {
+    let mut rig = TestRig::setup(RigConfig {
+        db_allowlist_mode: Some(0o600),
+        ..Default::default()
+    });
+    rig.start();
+    let session = rig.open_session(None);
+    let mut client = rig.client();
+    let op = db_query_op();
+    let root = rig.ledger_path.parent().unwrap().to_path_buf();
+    let guard_db = root.join("guard.db");
+    let grants_db = root.join("grants.db");
+
+    // 1. First declare pends — cycle 1, fresh queue entry (D9).
+    let decl = client
+        .capability_declare(&session.session_token, &op, None, None, None)
+        .unwrap();
+    assert_eq!(decl.status, "pending_approval");
+    let reason = decl.reason.clone().unwrap();
+    assert!(reason.contains("cycle 1"), "{reason}");
+    let queue_id = queue_id_from_reason(&reason);
+
+    // 2. Duplicate declare — cycle 2, SAME entry, no new review effort.
+    let decl2 = client
+        .capability_declare(&session.session_token, &op, None, None, None)
+        .unwrap();
+    assert_eq!(decl2.status, "pending_approval");
+    let reason2 = decl2.reason.unwrap();
+    assert!(reason2.contains("duplicate"), "{reason2}");
+    assert!(reason2.contains("cycle 2"), "{reason2}");
+    assert!(
+        reason2.contains(&queue_id),
+        "dedup references the live entry: {reason2}"
+    );
+    let conn = rusqlite::Connection::open(&guard_db).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pending_queue", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1, "dedup, not reproduction");
+
+    // 3. Operator resolves via the real binary (D9 re-declare model).
+    let resolve = std::process::Command::new(resolve_bin())
+        .args([
+            "--guard-db",
+            guard_db.to_str().unwrap(),
+            "--grants-db",
+            grants_db.to_str().unwrap(),
+            &queue_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        resolve.status.success(),
+        "resolve failed: {}",
+        String::from_utf8_lossy(&resolve.stderr)
+    );
+
+    // Canonical record transitioned; queue drained. (Dedup means exactly one
+    // anchor exists — the cycle-1 declare's.)
+    let conn = rusqlite::Connection::open(&guard_db).unwrap();
+    let (status, resolved): (String, Option<i64>) = conn
+        .query_row(
+            "SELECT status, resolved_at FROM action_requests WHERE action_type = 'db_query'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "trust-approved");
+    assert!(resolved.is_some(), "resolution is timestamped");
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pending_queue", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0, "queue drained on resolution");
+
+    // 4. Re-declare — grant hit elevates through the canonical gate (D9).
+    let decl3 = client
+        .capability_declare(&session.session_token, &op, None, None, None)
+        .unwrap();
+    assert_eq!(decl3.status, "granted", "reason: {:?}", decl3.reason);
+    let cap_id = decl3.capability_id.expect("grant issues a capability");
+
+    // 5. Invoke — filtered rows delivered; non-allowlisted value absent.
+    let inv = client
+        .capability_invoke(&session.session_token, &cap_id)
+        .unwrap();
+    assert_eq!(inv.disclosure, "redacted_output");
+    let data = inv.data.expect("RedactedOutput delivers data");
+    assert_eq!(data["columns"], serde_json::json!(["name", "quantity"]));
+    let rows = data["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], serde_json::json!(["milk", 2]));
+    assert_eq!(rows[1], serde_json::json!(["bread", 1]));
+    // Schema filtering is structural: 'full-fat' was never selectable.
+    assert!(!serde_json::to_string(&data).unwrap().contains("full-fat"));
+    // The proof still rides along (four facts intact — D5).
+    assert!(!inv.proof.digest_hex.is_empty());
+
+    // 6. Ledger cross-references: authorized + delivered for this op.
+    let ledger_text = std::fs::read_to_string(&rig.ledger_path).unwrap();
+    assert!(ledger_text.contains("capability_authorized"));
+    assert!(ledger_text.contains("result_delivered"));
+}
+
+#[test]
+fn p2_resolve_refuses_expired_pending_entry() {
+    let mut rig = TestRig::setup(RigConfig {
+        db_allowlist_mode: Some(0o600),
+        ..Default::default()
+    });
+    rig.start();
+    let session = rig.open_session(None);
+    let mut client = rig.client();
+
+    let decl = client
+        .capability_declare(&session.session_token, &db_query_op(), None, None, None)
+        .unwrap();
+    assert_eq!(decl.status, "pending_approval");
+    let queue_id = queue_id_from_reason(&decl.reason.unwrap());
+
+    // Age the entry past the 28-day review horizon (lazy expiry — no cron).
+    let guard_db = rig.ledger_path.parent().unwrap().join("guard.db");
+    rusqlite::Connection::open(&guard_db)
+        .unwrap()
+        .execute(
+            "UPDATE pending_queue SET queued_at = unixepoch() - ?1",
+            rusqlite::params![29 * 86400],
+        )
+        .unwrap();
+
+    // Resolve refuses: the review horizon passed (D9).
+    let resolve = std::process::Command::new(resolve_bin())
+        .args([
+            "--guard-db",
+            guard_db.to_str().unwrap(),
+            "--grants-db",
+            rig.ledger_path
+                .parent()
+                .unwrap()
+                .join("grants.db")
+                .to_str()
+                .unwrap(),
+            &queue_id,
+        ])
+        .output()
+        .unwrap();
+    assert!(!resolve.status.success());
+    let stderr = String::from_utf8_lossy(&resolve.stderr);
+    assert!(stderr.contains("expired"), "{stderr}");
+
+    // Re-declare after expiry: fresh cycle, superseded entry replaced (D9).
+    let decl2 = client
+        .capability_declare(&session.session_token, &db_query_op(), None, None, None)
+        .unwrap();
+    assert_eq!(decl2.status, "pending_approval");
+    let reason2 = decl2.reason.unwrap();
+    assert!(reason2.contains("cycle 2"), "{reason2}");
+    let count: i64 = rusqlite::Connection::open(&guard_db)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM pending_queue", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1, "expired entry superseded, fresh one queued");
+}
+
+#[test]
+fn p2_resolve_unknown_queue_id_errors() {
+    let mut rig = TestRig::setup(RigConfig::default());
+    rig.start(); // daemon creates guard.db + grants.db
+    let root = rig.ledger_path.parent().unwrap().to_path_buf();
+    let resolve = std::process::Command::new(resolve_bin())
+        .args([
+            "--guard-db",
+            root.join("guard.db").to_str().unwrap(),
+            "--grants-db",
+            root.join("grants.db").to_str().unwrap(),
+            "no-such-id",
+        ])
+        .output()
+        .unwrap();
+    assert!(!resolve.status.success());
+    let stderr = String::from_utf8_lossy(&resolve.stderr);
+    assert!(stderr.contains("no pending_queue entry"), "{stderr}");
 }
 
 /// Helper kept out of the test list: ensure a path exists for diagnostics.
