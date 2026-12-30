@@ -1,0 +1,125 @@
+# capbroker
+
+A fail-closed capability broker for user-session authority. Agents get scoped,
+typed authority to perform protected operations — vault access, password-manager
+interaction, user-side queries — without ever receiving the underlying secrets
+or raw results.
+
+The name is the thesis: the broker *caps* what an agent can do and *brokers*
+the gap between "agent wants X" and "X happens". Authority flows through an
+authenticated session → declared capability → gate check → typed operation →
+proof. Every hop is ledgered. Nothing flows around it.
+
+This is not a sandbox, not a seccomp wrapper, not an LLM tool-permission
+layer. It is the authority layer for operations that touch real user secrets
+on a real machine, where "the agent asked nicely" is not an access control
+model.
+
+## Status
+
+**P0 — first vertical slice, implemented and tested.** One typed operation
+(`VaultProve`), full session handshake, hash-chained ledger, HMAC proofs,
+typed client. Design decisions D1–D8 are locked in
+[`specs/CAPBROKER_SPEC.md`](specs/CAPBROKER_SPEC.md); the code implements
+them as written. Changes to a decision require a new provenance entry — no
+silent overwrites.
+
+## What P0 does
+
+```
+agent process                    capbroker daemon (your uid, 0600 socket)
+─────────────                    ────────────────────────────────────────
+session.challenge(agent_id)  →   issues single-use nonce, bound to your pid
+sign(nonce, ed25519_key)          (key registered out-of-band)
+session.open(sig)             →   verifies, binds session to SO_PEERCRED
+                                  + process start-time; ledgered
+capability.declare(op)        →   gate check (mirror-guard seam, D7);
+                                  ledgered granted/denied
+capability.invoke(cap_id)    →   peer re-check → adapter decrypts the age
+                                  blob in-memory → zeroizes plaintext →
+                                  returns HMAC proof over the receipt.
+                                  The secret never leaves the process.
+proof.verify(digest)          →   session-bound, constant-time, recomputed
+ledger.tail()                 →   append-only hash chain, tamper-evident
+```
+
+Key properties, each with a test in `tests/p0_acceptance.rs`:
+
+- **Fail closed.** Broker down → protected ops denied. Corrupt ledger → the
+  daemon refuses to start. Vault or identity file group/world-readable →
+  refuses to start (§9.1). Unknown method, unknown op, unknown agent → deny.
+- **Stolen tokens don't travel.** Every authenticated request is bound to the
+  connecting process (SO_PEERCRED + `/proc/<pid>/stat` starttime, so PID reuse
+  doesn't help either). A token exfiltrated to another process gets `-32002`.
+- **No disclosure by default.** `VaultProve` delivers a proof, not the value.
+  The proof digest is an HMAC over an operation *receipt* — the plaintext
+  influences no broker-held byte, so there is no offline guessing oracle
+  (the failure mode of sha256-of-plaintext proofs, D5).
+- **Sessions die on restart** (D2). Liveness is in-memory by design; the
+  ledger survives and replays capability/audit history, consumed one-shots
+  stay consumed.
+- **Expiry is bounded** (D6): 15 min ≤ session TTL ≤ 24 h, enforced at
+  `session.open` unconditionally. Default 1 h.
+
+## What P0 deliberately does not do
+
+- No mirror-guard integration yet — the gate seam (`src/gate.rs`) carries an
+  internal policy check with the D7 field mapping reserved; P1 swaps the body.
+- No multi-field op scopes, no `AppFill`/browser adapters — those arrive with
+  P2. The `OpId` enum and contract registry are built to extend without
+  breaking the wire format.
+- No remote ledger anchoring. The hash chain detects modification/truncation/
+  reordering of *existing* records; a compromised broker could still fabricate
+  internally-consistent new ones. External anchoring (mirror-log ingestion) is
+  the mitigation, and it's future work. The unanchored-tail caveat is documented
+  in `src/ledger.rs`.
+
+## Build & test
+
+```sh
+cargo build --workspace
+cargo test --workspace        # 36 unit + 14 acceptance + 4 client tests
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+The acceptance suite spawns the real daemon binary per test (fresh vault,
+ledger, socket in a tempdir) and drives it through `capbroker-client` — the
+typed client is not a test convenience, it's the supported integration surface.
+
+## Run
+
+```sh
+capbroker \
+  --vault-dir ~/.config/secrets-bridge/vault \
+  --identity-file ~/.config/secrets-bridge/keypairs/session-X.priv \
+  --agents-file /path/to/agents.json
+```
+
+`agents.json` maps agent ids to Ed25519 public keys (hex), registered
+out-of-band: `{"agents": {"my-agent": "<64-hex>"}}`.
+
+Live smoke against a running daemon:
+
+```sh
+cargo run -p capbroker-client --example live_smoke -- \
+  "$XDG_RUNTIME_DIR/capbroker.sock" my-agent
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `specs/CAPBROKER_SPEC.md` | The spec. D1–D8 locked with provenance UUIDs. |
+| `src/session.rs` | Handshake, peer binding, D6 bounds |
+| `src/gate.rs` | Mirror-guard seam (D7: operation facts only) |
+| `src/operation.rs` | Closed `OpId` enum + contract registry |
+| `src/capability.rs` | Per-session namespace, one-shot consumption |
+| `src/ledger.rs` | Append-only hash-chained JSONL |
+| `src/proof.rs` | HMAC receipt digests (D5) |
+| `src/adapters/vault.rs` | secrets-bridge layout, in-memory decrypt |
+| `src/server.rs` | Socket server + dispatch |
+| `capbroker-client/` | Typed client (D8), mock-daemon tests, smoke example |
+
+## License
+
+AGPL-3.0-or-later, matching the riod sibling project.
