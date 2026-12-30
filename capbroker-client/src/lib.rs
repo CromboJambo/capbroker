@@ -54,6 +54,14 @@ pub const CODE_EXPIRY_OUT_OF_BOUNDS: i32 = -32006;
 pub enum OpId {
     /// Proof-of-access to a vault secret; the value never leaves the broker.
     VaultProve { secret_name: String },
+    /// Bounded read against an operator-allowlisted user database (P2).
+    /// `database` is a KEY into the allowlist config — never a path.
+    /// Mirrors `capbroker::operation::OpId::DbQuery`.
+    DbQuery {
+        database: String,
+        table: String,
+        limit: u32,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]

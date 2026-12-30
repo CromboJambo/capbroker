@@ -149,10 +149,14 @@ Hard lines (enforced by construction, covered by tests):
   HIGH_RISK_COMMANDS / MEDIUM_RISK_COMMANDS. A collision is intentional
   fail-safe escalation (an op named `curl` → High risk → Interrupted), not a
   bug to route around.
-- **Wire-level Pending path is unit-tested only.** P1 registers no
-  Destructive/FullResult op, so the concierge pending queue cannot be exercised
-  end-to-end through the socket until P2 adds the first review-tier op. The
-  annealed Granted path IS tested end-to-end against a real GuardDb.
+- **Wire-level Pending path exercised end-to-end (P2).** `DbQuery`
+  (`RedactedOutput` → quarantined layer) is the first review-tier op;
+  `p2_db_query_declare_pends_end_to_end` drives a declare through the real
+  daemon and asserts the durable concierge records in guard.db
+  (`pending_queue` entry + `action_requests` provenance anchor). The annealed
+  Granted path remains tested end-to-end against a real GuardDb. Delivery of
+  query results (the `RedactedOutput` data field) waits on open question §13.4
+  — approval-resolution semantics — so no db_query capability can exist yet.
 - **Two SQLite connections to one guard.db file.** Gate/pipeline reads and
   concierge writes use separate handles (GateConcierge::with_db consumes its
   own). busy_timeout(5s) on both keeps concurrent declares queueing briefly

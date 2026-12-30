@@ -5,6 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Maximum rows a single `DbQuery` may return. The adapter re-checks this
+/// regardless of what the op payload claims (defense in depth).
+pub const MAX_DB_QUERY_LIMIT: u32 = 100;
+
 /// Closed enum of typed operations registered at build time (spec §5.1).
 ///
 /// Each variant carries its own narrowest binding — for P0 the scope IS the
@@ -15,6 +19,17 @@ use serde::{Deserialize, Serialize};
 pub enum OpId {
     /// Proof-of-access to a vault secret; the value never leaves the broker.
     VaultProve { secret_name: String },
+    /// Bounded read against an operator-allowlisted user database (P2, spec
+    /// §11). `database` is a KEY into the allowlist config — never a path.
+    /// The adapter opens read-only, selects only allowlisted columns, and
+    /// binds the limit as a SQL parameter. Delivery is schema-filtered
+    /// (`RedactedOutput`); results reach the agent only through the
+    /// approval-resolution flow (future work — declares pend at the gate).
+    DbQuery {
+        database: String,
+        table: String,
+        limit: u32,
+    },
 }
 
 impl OpId {
@@ -22,14 +37,22 @@ impl OpId {
     pub fn name(&self) -> &'static str {
         match self {
             OpId::VaultProve { .. } => "vault_prove",
+            OpId::DbQuery { .. } => "db_query",
         }
     }
 
     /// The narrowest binding this op carries — audit field and proof-receipt
-    /// component (spec §7).
+    /// component (spec §7). Multi-field bindings serialize canonically; the
+    /// `:` separator is excluded from identifier charsets, so the encoding
+    /// is injective (no two distinct ops share a scope string).
     pub fn scope_binding(&self) -> String {
         match self {
             OpId::VaultProve { secret_name } => secret_name.clone(),
+            OpId::DbQuery {
+                database,
+                table,
+                limit,
+            } => format!("{database}:{table}:{limit}"),
         }
     }
 
@@ -37,28 +60,49 @@ impl OpId {
     ///
     /// VaultProve names map to filesystem paths, so the charset is deliberately
     /// narrow: path-traversal defense in depth (the adapter re-checks
-    /// containment via canonicalization regardless).
+    /// containment via canonicalization regardless). DbQuery identifiers are
+    /// matched by exact equality against the operator allowlist — the charset
+    /// check keeps SQL quoting unambiguous as a second layer.
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            OpId::VaultProve { secret_name } => {
-                if secret_name.is_empty() || secret_name.len() > 128 {
-                    return Err("secret_name must be 1..=128 chars".into());
-                }
-                // Bare dot components can never be valid secret names; the
-                // charset below already excludes '/', but reject explicitly.
-                if secret_name == "." || secret_name == ".." {
-                    return Err("secret_name may not be a bare dot component".into());
-                }
-                if !secret_name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-                {
-                    return Err("secret_name may contain only [A-Za-z0-9._-]".into());
+            OpId::VaultProve { secret_name } => check_identifier(secret_name, "secret_name"),
+            OpId::DbQuery {
+                database,
+                table,
+                limit,
+            } => {
+                check_identifier(database, "database")?;
+                check_identifier(table, "table")?;
+                if *limit < 1 || *limit > MAX_DB_QUERY_LIMIT {
+                    return Err(format!(
+                        "limit must be 1..={MAX_DB_QUERY_LIMIT}, got {limit}"
+                    ));
                 }
                 Ok(())
             }
         }
     }
+}
+
+/// Shared identifier charset: ASCII alphanumerics plus `._-`, bounded length,
+/// bare dot components rejected (path-traversal defense). Public because the
+/// DB allowlist validator applies the same discipline to operator-supplied
+/// keys/columns (they are quoted into SQL — the charset keeps quoting
+/// unambiguous).
+pub fn check_identifier(value: &str, field: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > 128 {
+        return Err(format!("{field} must be 1..=128 chars"));
+    }
+    if value == "." || value == ".." {
+        return Err(format!("{field} may not be a bare dot component"));
+    }
+    if !value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!("{field} may contain only [A-Za-z0-9._-]"));
+    }
+    Ok(())
 }
 
 /// What the agent is allowed to receive back (spec §5.2). The agent never
@@ -103,6 +147,13 @@ pub fn contract_for(op: &OpId) -> Option<OperationContract> {
             disclosure: DisclosurePolicy::ProofOnly,
             side_effect: SideEffectPolicy::ReadOnly,
         }),
+        OpId::DbQuery { .. } => Some(OperationContract {
+            // Schema-filtered delivery (spec §5.2): the allowlisted column
+            // subset IS the filter; anything else is withheld. Read-only —
+            // the adapter opens the database with SQLITE_OPEN_READ_ONLY.
+            disclosure: DisclosurePolicy::RedactedOutput,
+            side_effect: SideEffectPolicy::ReadOnly,
+        }),
     }
 }
 
@@ -113,6 +164,14 @@ mod tests {
     fn prove(name: &str) -> OpId {
         OpId::VaultProve {
             secret_name: name.into(),
+        }
+    }
+
+    fn query(database: &str, table: &str, limit: u32) -> OpId {
+        OpId::DbQuery {
+            database: database.into(),
+            table: table.into(),
+            limit,
         }
     }
 
@@ -144,7 +203,7 @@ mod tests {
         // Every OpId variant must have a registered contract (fail-closed:
         // an unregistered op is denied, but that should be a build-time bug,
         // not a runtime surprise).
-        let all = vec![prove("fixture")];
+        let all = vec![prove("fixture"), query("groceries", "items", 10)];
         for op in &all {
             assert!(
                 contract_for(op).is_some(),
@@ -159,6 +218,62 @@ mod tests {
         let contract = contract_for(&prove("fixture")).expect("registered");
         assert_eq!(contract.disclosure, DisclosurePolicy::ProofOnly);
         assert_eq!(contract.side_effect, SideEffectPolicy::ReadOnly);
+    }
+
+    #[test]
+    fn test_db_query_contract_is_redacted_output_read_only() {
+        let contract = contract_for(&query("groceries", "items", 10)).expect("registered");
+        assert_eq!(contract.disclosure, DisclosurePolicy::RedactedOutput);
+        assert_eq!(contract.side_effect, SideEffectPolicy::ReadOnly);
+    }
+
+    #[test]
+    fn test_db_query_validate_accepts_plain_identifiers() {
+        assert!(query("groceries", "items", 10).validate().is_ok());
+        assert!(query("db_1", "tbl-2.x", MAX_DB_QUERY_LIMIT)
+            .validate()
+            .is_ok());
+        assert!(query("g", "t", 1).validate().is_ok());
+    }
+
+    #[test]
+    fn test_db_query_validate_rejects_bad_input() {
+        assert!(query("../etc", "items", 10).validate().is_err());
+        assert!(query("groceries", "a/b", 10).validate().is_err());
+        assert!(query("groceries", "..", 10).validate().is_err());
+        assert!(query("", "items", 10).validate().is_err());
+        // Limit bounds: zero and over-max are schema violations even though
+        // the struct would hold them (the adapter re-checks regardless).
+        assert!(query("groceries", "items", 0).validate().is_err());
+        assert!(query("groceries", "items", MAX_DB_QUERY_LIMIT + 1)
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn test_db_query_scope_binding_is_injective() {
+        // ':' is excluded from identifier charsets, so distinct ops never
+        // share a scope string (proof receipts bind to it — spec §7).
+        let a = query("groceries", "items", 10);
+        let b = query("groceries", "items:10", 1); // ':' in table → invalid op, but scope differs anyway
+        assert_ne!(a.scope_binding(), b.scope_binding());
+        assert_eq!(a.scope_binding(), "groceries:items:10");
+        assert_ne!(
+            query("g", "t", 1).scope_binding(),
+            query("g", "t", 2).scope_binding()
+        );
+    }
+
+    #[test]
+    fn test_db_query_serde_round_trip_is_tagged() {
+        let op = query("groceries", "items", 10);
+        let json = serde_json::to_value(&op).unwrap();
+        assert_eq!(json["op"], "db_query");
+        assert_eq!(json["database"], "groceries");
+        assert_eq!(json["table"], "items");
+        assert_eq!(json["limit"], 10);
+        let back: OpId = serde_json::from_value(json).unwrap();
+        assert_eq!(back, op);
     }
 
     #[test]

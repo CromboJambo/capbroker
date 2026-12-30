@@ -13,6 +13,7 @@ use std::sync::Arc;
 use clap::Parser;
 use ed25519_dalek::VerifyingKey;
 
+use capbroker::adapters::db::DbAdapter;
 use capbroker::adapters::vault::VaultAdapter;
 use capbroker::capability::CapabilityStore;
 use capbroker::error::CapbrokerError;
@@ -61,6 +62,13 @@ struct Args {
     /// to start if it cannot be opened (§5.3, §9.5). Default: next to the ledger.
     #[arg(long)]
     guard_db: Option<PathBuf>,
+
+    /// Operator DB allowlist for the P2 db_query adapter (JSON: database keys
+    /// → absolute SQLite paths → allowlisted tables/columns). Must be
+    /// owner-only or the broker refuses to start (§9.1 discipline). When
+    /// absent, db_query ops are denied fail-closed at execution.
+    #[arg(long)]
+    db_allowlist: Option<PathBuf>,
 
     /// Daemon-wide default session TTL in seconds (D6 bounds: 900..=86400).
     #[arg(long, default_value_t = DEFAULT_SESSION_TTL_SECS)]
@@ -113,6 +121,16 @@ fn real_main() -> Result<(), CapbrokerError> {
     let vault = VaultAdapter::new(args.vault_dir.clone(), args.identity_file.clone());
     vault.check_permissions()?;
 
+    // 2b. DB adapter allowlist (P2) — same §9.1 discipline: owner-only or
+    //     refuse to start. Absent allowlist = db_query denied fail-closed at
+    //     execution (the op still pends at the gate like any review-tier op).
+    let db = DbAdapter::new(args.db_allowlist.clone())?;
+    if db.is_configured() {
+        tracing::info!("db query allowlist loaded");
+    } else {
+        tracing::info!("no --db-allowlist configured — db_query ops denied fail-closed");
+    }
+
     // 3. Ledger — chain verification; corrupt ledger = refuse to run (§6/§9.5).
     if let Some(parent) = ledger_path.parent() {
         use std::os::unix::fs::DirBuilderExt;
@@ -155,6 +173,7 @@ fn real_main() -> Result<(), CapbrokerError> {
         capabilities,
         ledger,
         vault,
+        db,
         proof_key,
         gate,
     ));

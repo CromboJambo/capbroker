@@ -36,6 +36,9 @@ struct RigConfig {
     vault_mode: u32,
     identity_mode: u32,
     session_ttl_secs: Option<u64>,
+    /// When Some(mode), setup writes a minimal valid DB allowlist at that
+    /// mode and passes --db-allowlist. Used for §9.1-style permission tests.
+    db_allowlist_mode: Option<u32>,
 }
 
 impl Default for RigConfig {
@@ -44,6 +47,7 @@ impl Default for RigConfig {
             vault_mode: 0o700,
             identity_mode: 0o600,
             session_ttl_secs: None,
+            db_allowlist_mode: None,
         }
     }
 }
@@ -56,6 +60,7 @@ struct TestRig {
     identity_path: PathBuf,
     agents_path: PathBuf,
     hmac_key_path: PathBuf,
+    db_allowlist_path: Option<PathBuf>,
     agent_signing: Key32,
     /// Unique per rig — leak scans assert its absence from broker outputs.
     fixture_value: String,
@@ -113,6 +118,28 @@ impl TestRig {
         )
         .unwrap();
 
+        // Optional DB allowlist (P2 permission tests). The referenced SQLite
+        // file need not exist at startup — the adapter only opens it at query
+        // time, and load() validates structure/permissions, not existence.
+        let db_allowlist_path = config.db_allowlist_mode.map(|mode| {
+            let p = root.join("db-allowlist.json");
+            std::fs::write(
+                &p,
+                serde_json::json!({
+                    "databases": {
+                        "groceries": {
+                            "path": root.join("groceries.sqlite"),
+                            "tables": { "items": ["name", "quantity"] }
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        });
+
         Self {
             dir,
             socket_path: root.join("capbroker.sock"),
@@ -121,6 +148,7 @@ impl TestRig {
             identity_path,
             agents_path,
             hmac_key_path: root.join("hmac.key"),
+            db_allowlist_path,
             agent_signing: AGENT_SIGNING,
             fixture_value,
             daemon: None,
@@ -147,6 +175,9 @@ impl TestRig {
         ]);
         if let Some(ttl) = self.config.session_ttl_secs {
             cmd.args(["--session-ttl-secs", &ttl.to_string()]);
+        }
+        if let Some(al) = &self.db_allowlist_path {
+            cmd.args(["--db-allowlist", al.to_str().unwrap()]);
         }
         cmd.stderr(Stdio::piped()).stdout(Stdio::null());
         cmd
@@ -748,6 +779,83 @@ fn path_traversal_op_denied_at_gate() {
     // Denied declarations are ledgered.
     let ledger_text = std::fs::read_to_string(&rig.ledger_path).unwrap();
     assert!(ledger_text.contains("capability_denied"));
+}
+
+// ---- P2: review tier end-to-end (first non-auto-eligible op) ----
+
+#[test]
+fn p2_db_query_declare_pends_end_to_end() {
+    let mut rig = TestRig::setup(RigConfig::default());
+    rig.start();
+    let session = rig.open_session(None);
+    let mut client = rig.client();
+
+    // DbQuery is RedactedOutput → quarantined trust layer (P1 mapping) →
+    // the canonical gate returns Pending → concierge queues it. This is the
+    // first end-to-end exercise of the review tier through the real daemon.
+    let op = capbroker_client::OpId::DbQuery {
+        database: "groceries".into(),
+        table: "items".into(),
+        limit: 10,
+    };
+    let decl = client
+        .capability_declare(&session.session_token, &op, None, None, None)
+        .unwrap();
+    assert_eq!(decl.status, "pending_approval");
+    assert!(
+        decl.capability_id.is_none(),
+        "pending declares issue no capability"
+    );
+    let reason = decl.reason.expect("pending declares carry a reason");
+    assert!(
+        reason.contains("pending_queue entry"),
+        "unexpected reason: {reason}"
+    );
+
+    // Durable record: the canonical concierge queued the entry in guard.db.
+    let guard_path = rig.ledger_path.parent().unwrap().join("guard.db");
+    let conn = rusqlite::Connection::open(&guard_path).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pending_queue", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1, "exactly one queued entry");
+    let action_type: String = conn
+        .query_row("SELECT action_type FROM pending_queue LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(action_type, "db_query");
+    // The provenance anchor exists too (gate step 4 verified it before the
+    // verdict — a missing row would have Interrupted, not Pending).
+    let anchors: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM action_requests WHERE action_type = 'db_query'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(anchors, 1);
+
+    // Capbroker's ledger cross-reference: pending is its own auditable fact,
+    // distinct from granted and denied (§6 four-facts discipline).
+    let ledger_text = std::fs::read_to_string(&rig.ledger_path).unwrap();
+    assert!(ledger_text.contains("capability_pending_approval"));
+}
+
+#[test]
+fn p2_world_readable_db_allowlist_refuses_start() {
+    // §9.1 discipline extends to the DB allowlist: it reveals database paths
+    // and schema layout, so group/world-readable content refuses startup —
+    // before the ledger is touched (no side effects from a refused start).
+    let mut rig = TestRig::setup(RigConfig {
+        db_allowlist_mode: Some(0o644),
+        ..Default::default()
+    });
+    let stderr = rig.start_expect_refusal();
+    assert!(
+        stderr.contains("group/world accessible") && stderr.contains("allowlist"),
+        "unexpected refusal output:\n{stderr}"
+    );
 }
 
 /// Helper kept out of the test list: ensure a path exists for diagnostics.

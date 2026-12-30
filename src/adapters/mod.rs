@@ -3,4 +3,5 @@
 //! privileges. The agent process never links adapter code and never holds
 //! vault keys — that separation is the whole point of the broker.
 
+pub mod db;
 pub mod vault;

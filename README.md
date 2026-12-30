@@ -17,14 +17,17 @@ model.
 
 ## Status
 
-**P1 — canonical gate integration, implemented and tested.** The P0 vertical
-slice (one typed operation `VaultProve`, full session handshake, hash-chained
-ledger, HMAC proofs, typed client) now routes every `capability.declare`
-through mirror-lab/mirror-guard — the single canonical authorization
-implementation (D1). Design decisions D1–D8 are locked in
-[`specs/CAPBROKER_SPEC.md`](specs/CAPBROKER_SPEC.md); the fork disposition is
-inventoryed in [`specs/GUARD_INVENTORY.md`](specs/GUARD_INVENTORY.md). Changes
-to a decision require a new provenance entry — no silent overwrites.
+**P2 (partial) — first review-tier op landed.** The P0 vertical slice (one
+typed operation `VaultProve`, full session handshake, hash-chained ledger,
+HMAC proofs, typed client) routes every `capability.declare` through
+mirror-lab/mirror-guard — the single canonical authorization implementation
+(D1). P2 adds the `DbQuery` adapter (user-side DB query, `RedactedOutput`)
+and exercises the review tier end-to-end; password-manager fill and
+Vaultwarden session holding remain future work. Design decisions D1–D8 are
+locked in [`specs/CAPBROKER_SPEC.md`](specs/CAPBROKER_SPEC.md); the fork
+disposition is inventoryed in
+[`specs/GUARD_INVENTORY.md`](specs/GUARD_INVENTORY.md). Changes to a decision
+require a new provenance entry — no silent overwrites.
 
 ## What P0 does
 
@@ -79,7 +82,7 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
 - **Review tier.** Contracts that are not (read-only ∧ non-disclosing) map to
   mirror-guard's quarantined layer → `pending_approval` on the wire, no
   capability issued. P1 registers no review-tier op yet; the path is
-  unit-tested and goes end-to-end when P2 adds the first one.
+  unit-tested and went end-to-end at P2 with `DbQuery` (below).
 - **Fork inventory (D1 obligation 1).** All 57 files of `crabjar/crates/guard`
   dispositioned: superseded by canonical mirror-guard, superseded by capbroker
   machinery, or fork-only with three registered port candidates. Neither
@@ -100,11 +103,43 @@ Key properties, each with a test in `tests/p0_acceptance.rs`:
   the mitigation, and it's future work. The unanchored-tail caveat is documented
   in `src/ledger.rs`.
 
+## What P2 adds
+
+- **`DbQuery` — first review-tier op** (spec §11, user-side DB query with
+  `RedactedOutput`). Bounded reads against operator-allowlisted SQLite
+  databases: the allowlist maps database KEYS (never paths) to absolute files
+  and per-table column subsets. The adapter opens `SQLITE_OPEN_READ_ONLY`
+  (a missing file is an error, never a creation), selects only allowlisted
+  columns — never `SELECT *` — and binds the limit as a SQL parameter
+  (hard cap 100). Identifiers are charset-validated at the op layer, matched
+  by exact equality against the allowlist, and quoted into SQL: three layers.
+- **Allowlist discipline = §9.1.** The allowlist reveals database paths and
+  schema layout, so it must be owner-only (0600) or the broker refuses to
+  start — before the ledger is touched. No allowlist configured → every
+  `db_query` denied fail-closed at execution.
+- **Review tier, end-to-end.** `DbQuery` declares pend at the canonical gate
+  (quarantined layer → `Pending` → concierge queue). Acceptance test
+  `p2_db_query_declare_pends_end_to_end` asserts the durable records in
+  guard.db (`pending_queue` + `action_requests` anchor) and the ledger
+  cross-reference. This is the first non-auto-eligible op exercised through
+  the real daemon.
+
+## What P2 deliberately does not do
+
+- **No delivery of query results yet.** The `RedactedOutput` data field lands
+  with the approval-resolution flow (spec §13 open question 4): how a queued
+  entry gets resolved, and whether resolution issues a session-bound
+  capability or requires re-declare, spans capbroker's ephemeral sessions (D2)
+  and the concierge's durable queue. Until then, declares pend and no
+  db_query capability can exist — the invoke path denies honestly.
+- No password-manager fill (`NeverDisclose`) or Vaultwarden session holding —
+  the other two P2 adapters from the spec's phase plan.
+
 ## Build & test
 
 ```sh
 cargo build --workspace
-cargo test --workspace        # 46 unit + 14 acceptance + 4 client tests
+cargo test --workspace        # 61 unit + 16 acceptance + 4 client tests
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
@@ -118,11 +153,26 @@ typed client is not a test convenience, it's the supported integration surface.
 capbroker \
   --vault-dir ~/.config/secrets-bridge/vault \
   --identity-file ~/.config/secrets-bridge/keypairs/session-X.priv \
-  --agents-file /path/to/agents.json
+  --agents-file /path/to/agents.json \
+  --db-allowlist /path/to/db-allowlist.json   # optional; P2 db_query
 ```
 
 `agents.json` maps agent ids to Ed25519 public keys (hex), registered
 out-of-band: `{"agents": {"my-agent": "<64-hex>"}}`.
+
+`db-allowlist.json` (owner-only, 0600) maps database keys to absolute SQLite
+files and per-table column subsets — only listed columns are ever selectable:
+
+```json
+{
+  "databases": {
+    "groceries": {
+      "path": "/home/you/.local/share/groceries/db.sqlite",
+      "tables": { "items": ["name", "quantity"] }
+    }
+  }
+}
+```
 
 Live smoke against a running daemon:
 
@@ -144,6 +194,7 @@ cargo run -p capbroker-client --example live_smoke -- \
 | `src/ledger.rs` | Append-only hash-chained JSONL |
 | `src/proof.rs` | HMAC receipt digests (D5) |
 | `src/adapters/vault.rs` | secrets-bridge layout, in-memory decrypt |
+| `src/adapters/db.rs` | P2 DB-query adapter: allowlist, read-only, column-filtered |
 | `src/server.rs` | Socket server + dispatch |
 | `capbroker-client/` | Typed client (D8), mock-daemon tests, smoke example |
 

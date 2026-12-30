@@ -471,6 +471,13 @@ typed-client timing (D8). Remaining:
    enforced in src/gate.rs via `policy_for` / `mirror_context`.)*
 3. Remote ledger anchoring: out of scope for v1; revisit if T3 residual risk is
    deemed unacceptable.
+4. Approval-resolution semantics for review-tier ops (surfaced by P2): queued
+   pending entries need a resolution path — operator CLI? TTL on queue entries?
+   Does resolution issue a capability bound to the declaring session, or does
+   the agent re-declare after approval? The concierge `PendingQueue` is durable
+   and session-agnostic; capbroker sessions are ephemeral (D2), so "approve
+   then invoke" spans two lifetimes. Design work before any db_query delivery
+   ships — until then, declares pend and no capability can exist.
 
 ---
 

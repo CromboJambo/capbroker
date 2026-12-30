@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::adapters::db::DbAdapter;
 use crate::adapters::vault::VaultAdapter;
 use crate::capability::CapabilityStore;
 use crate::error::{CapbrokerError, CODE_PARSE_ERROR};
@@ -49,6 +50,8 @@ pub struct ServerState {
     pub capabilities: Mutex<CapabilityStore>,
     pub ledger: Mutex<Ledger>,
     pub vault: VaultAdapter,
+    /// P2 DB-query adapter (operator allowlist; `None` = fail-closed deny).
+    pub db: DbAdapter,
     pub proof_key: ProofKey,
     /// P1: canonical mirror-guard seam (D1/D7). Opened fail-closed at startup.
     pub gate: GateIntegration,
@@ -63,6 +66,7 @@ impl ServerState {
         capabilities: CapabilityStore,
         ledger: Ledger,
         vault: VaultAdapter,
+        db: DbAdapter,
         proof_key: ProofKey,
         gate: GateIntegration,
     ) -> Self {
@@ -72,6 +76,7 @@ impl ServerState {
             capabilities: Mutex::new(capabilities),
             ledger: Mutex::new(ledger),
             vault,
+            db,
             proof_key,
             gate,
             started: Instant::now(),
@@ -360,6 +365,14 @@ fn handle_invoke(
     // 4. Execute the typed adapter — no locks held (age decryption blocks).
     let result = match &cap.op {
         OpId::VaultProve { secret_name } => state.vault.prove_access(secret_name),
+        // P2: db_query delivery (the RedactedOutput data field) lands with
+        // the approval-resolution flow. Unreachable via wire today — declares
+        // pend at the gate, and the disclosure check above rejects
+        // non-ProofOnly before execution — but this arm keeps the match
+        // exhaustive and the failure honest if that ever changes.
+        OpId::DbQuery { .. } => Err(CapbrokerError::Denied(
+            "db_query delivery pending approval-resolution flow".into(),
+        )),
     };
     if let Err(e) = result {
         // "Granted but execution failed" is an auditable distinction (§6).
